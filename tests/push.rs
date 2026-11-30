@@ -184,6 +184,8 @@ fn fork_with_unpushed_branches(root: &Path) -> std::path::PathBuf {
 fn push_names_the_branches_it_leaves_local() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = fork_with_unpushed_branches(tmp.path());
+    // A new commit on a, so it has something to push.
+    commit_file(&tmp.path().join("wt-a"), "a2.txt");
 
     let plan = wt_sync(&repo, &["--all", "--push", "-n"]);
     assert!(plan.contains("push a to origin"), "{plan}");
