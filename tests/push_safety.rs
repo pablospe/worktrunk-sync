@@ -58,6 +58,16 @@ fn wt_sync(dir: &Path, args: &[&str]) -> String {
     text
 }
 
+/// Runs wt-sync and expects it to fail, as it does when it holds a branch back.
+fn wt_sync_fails(dir: &Path, args: &[&str]) -> String {
+    let (output, text) = run(dir, args);
+    assert!(
+        !output.status.success(),
+        "wt-sync {args:?} succeeded:\n{text}"
+    );
+    text
+}
+
 struct Setup {
     root: PathBuf,
     repo: PathBuf,
@@ -76,16 +86,34 @@ impl Setup {
         git(&self.origin(), &["rev-parse", "pr"])
     }
 
+    fn remote_child(&self) -> String {
+        git(&self.origin(), &["rev-parse", "child"])
+    }
+
+    fn local(&self, branch: &str) -> String {
+        git(&self.repo, &["rev-parse", branch])
+    }
+
     /// The maintainer pushes one commit onto `pr`; returns its SHA.
     fn maintainer_pushes(&self) -> String {
+        self.maintainer_pushes_file("maintainer.txt")
+    }
+
+    fn maintainer_pushes_file(&self, name: &str) -> String {
         git(&self.maintainer, &["fetch", "-q", "origin"]);
         git(
             &self.maintainer,
             &["checkout", "-q", "-B", "pr", "origin/pr"],
         );
-        commit_file(&self.maintainer, "maintainer.txt");
+        commit_file(&self.maintainer, name);
         git(&self.maintainer, &["push", "-q", "origin", "pr"]);
         git(&self.maintainer, &["rev-parse", "HEAD"])
+    }
+
+    /// A new commit on main, pushed.
+    fn main_moves(&self) {
+        commit_file(&self.repo, "main2.txt");
+        git(&self.repo, &["push", "-q", "origin", "main"]);
     }
 }
 
@@ -150,24 +178,56 @@ fn fetch_then_push_keeps_a_commit_pushed_by_someone_else() {
     let tmp = tempfile::tempdir().unwrap();
     let s = setup(tmp.path());
     let theirs = s.maintainer_pushes();
+    let child_before = s.remote_child();
 
     // A dry run doesn't fetch, so fetch first, as the real run will.
     git(&s.repo, &["fetch", "-q", "origin"]);
     let plan = wt_sync(&s.pr, &["-p", "-n", "-v"]);
-    assert!(
-        !plan.contains("push --force-with-lease origin pr"),
-        "{plan}"
-    );
-    assert!(plan.contains("Not pushing pr"), "{plan}");
+    assert!(plan.contains("Skipping pr"), "{plan}");
+    assert!(!plan.contains("push pr"), "{plan}");
+    assert!(!plan.contains("$ git push"), "{plan}");
 
-    let out = wt_sync(&s.pr, &["-f", "-p"]);
+    let out = wt_sync_fails(&s.pr, &["-f", "-p"]);
     assert_eq!(
         s.remote_pr(),
         theirs,
         "maintainer's commit was dropped:\n{out}"
     );
-    assert!(out.contains("Not pushing pr"), "{out}");
-    assert!(!out.contains("Pushed pr"), "{out}");
+    assert_eq!(s.remote_child(), child_before, "{out}");
+    assert!(out.contains("Skipping pr"), "{out}");
+    assert!(!out.contains("Pushed"), "{out}");
+}
+
+#[test]
+fn behind_branch_is_not_rebased_without_pull() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    let theirs = s.maintainer_pushes();
+    s.main_moves();
+    let (pr_before, child_before) = (s.local("pr"), s.local("child"));
+
+    // Rebasing pr onto the new main would make it diverge from origin/pr,
+    // so the --pull the warning suggests could no longer fast-forward it.
+    let out = wt_sync_fails(&s.pr, &["-f", "-p"]);
+    assert!(out.contains("Run with --pull"), "{out}");
+    assert!(
+        out.contains("Skipping child: its parent pr was skipped"),
+        "{out}"
+    );
+    assert_eq!(s.local("pr"), pr_before, "{out}");
+    assert_eq!(s.local("child"), child_before, "{out}");
+    assert_eq!(s.remote_pr(), theirs, "{out}");
+    assert_eq!(s.remote_child(), child_before, "{out}");
+
+    // ...and it can.
+    let out = wt_sync(&s.pr, &["-u", "-p"]);
+    assert!(out.contains("Fast-forwarded pr"), "{out}");
+    // pr was fast-forwarded, then rebased: the maintainer's commit is in it,
+    // under a new SHA.
+    git(&s.repo, &["cat-file", "-e", "pr:maintainer.txt"]);
+    assert!(is_ancestor(&s.repo, "main", "pr"), "{out}");
+    assert_eq!(s.remote_pr(), s.local("pr"), "{out}");
+    assert_eq!(s.remote_child(), s.local("child"), "{out}");
 }
 
 #[test]
@@ -183,32 +243,32 @@ fn pull_fast_forwards_a_stack_branch_that_is_behind_its_remote() {
         "maintainer's commit was dropped:\n{out}"
     );
     // pr picked up the commit, and child was rebased onto it.
-    assert_eq!(git(&s.repo, &["rev-parse", "pr"]), theirs, "{out}");
+    assert_eq!(s.local("pr"), theirs, "{out}");
     assert!(s.pr.join("maintainer.txt").exists(), "{out}");
     assert!(is_ancestor(&s.repo, &theirs, "child"), "{out}");
     assert!(out.contains("Fast-forwarded pr"), "{out}");
     // child was rewritten on top of it, so its push goes out.
-    assert_eq!(
-        git(&s.origin(), &["rev-parse", "child"]),
-        git(&s.repo, &["rev-parse", "child"])
-    );
+    assert_eq!(s.remote_child(), s.local("child"));
 }
 
 #[test]
-fn diverged_stack_branch_is_not_pushed() {
+fn diverged_stack_branch_and_its_children_are_left_alone() {
     let tmp = tempfile::tempdir().unwrap();
     let s = setup(tmp.path());
     let theirs = s.maintainer_pushes();
     commit_file(&s.pr, "mine.txt");
+    let child_before = s.remote_child();
 
-    let out = wt_sync(&s.pr, &["-u", "-p"]);
+    let out = wt_sync_fails(&s.pr, &["-u", "-p"]);
     assert_eq!(
         s.remote_pr(),
         theirs,
         "maintainer's commit was dropped:\n{out}"
     );
-    assert!(out.contains("Not pushing pr"), "{out}");
-    assert!(out.contains("diverged"), "{out}");
+    // child would carry pr's unpublished commit without the maintainer's.
+    assert_eq!(s.remote_child(), child_before, "{out}");
+    assert_eq!(s.local("child"), child_before, "{out}");
+    assert!(out.contains("Skipping pr: it has diverged"), "{out}");
 }
 
 #[test]
@@ -218,27 +278,53 @@ fn push_only_keeps_a_commit_pushed_by_someone_else() {
     let theirs = s.maintainer_pushes();
     git(&s.repo, &["fetch", "-q", "origin"]);
 
-    let out = wt_sync(&s.pr, &["--push-only"]);
+    let out = wt_sync_fails(&s.pr, &["--push-only"]);
     assert_eq!(
         s.remote_pr(),
         theirs,
         "maintainer's commit was dropped:\n{out}"
     );
     assert!(out.contains("Not pushing pr"), "{out}");
+    assert!(!out.contains("Nothing to push"), "{out}");
 }
 
 #[test]
 fn rebased_branch_is_still_force_pushed() {
     let tmp = tempfile::tempdir().unwrap();
     let s = setup(tmp.path());
-    commit_file(&s.repo, "main2.txt");
-    git(&s.repo, &["push", "-q", "origin", "main"]);
+    s.main_moves();
 
     let out = wt_sync(&s.pr, &["-p"]);
     assert!(out.contains("Rebased pr onto main"), "{out}");
     assert!(out.contains("Pushed pr"), "{out}");
     assert!(out.contains("Pushed child"), "{out}");
-    assert_eq!(s.remote_pr(), git(&s.repo, &["rev-parse", "pr"]));
+    assert_eq!(s.remote_pr(), s.local("pr"));
+}
+
+#[test]
+fn rebased_branch_is_pushed_even_without_a_reflog() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    git(&s.repo, &["reflog", "expire", "--expire=all", "--all"]);
+    s.main_moves();
+
+    // This run's own rebase proves pr had its old remote tip.
+    let out = wt_sync(&s.pr, &["-p"]);
+    assert!(out.contains("Pushed pr"), "{out}");
+    assert_eq!(s.remote_pr(), s.local("pr"));
+    assert_eq!(s.remote_child(), s.local("child"));
+}
+
+#[test]
+fn dry_run_lists_the_pushes_of_branches_it_rebases() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    s.main_moves();
+
+    // pr and child match their remote branches now; the rebase changes that.
+    let plan = wt_sync(&s.pr, &["-p", "-n"]);
+    assert!(plan.contains("push pr to origin"), "{plan}");
+    assert!(plan.contains("push child to origin"), "{plan}");
 }
 
 #[test]
@@ -262,20 +348,41 @@ fn dry_run_shows_the_fast_forward_instead_of_the_push() {
     let s = setup(tmp.path());
     s.maintainer_pushes();
     git(&s.repo, &["fetch", "-q", "origin"]);
-    let before = git(&s.repo, &["rev-parse", "pr"]);
+    let before = s.local("pr");
 
     let plan = wt_sync(&s.pr, &["-u", "-p", "-n", "-v"]);
     assert!(
         plan.contains("Would fast-forward pr to origin/pr"),
         "{plan}"
     );
+    assert!(
+        plan.contains("merge --ff-only --no-overwrite-ignore refs/remotes/origin/pr"),
+        "{plan}"
+    );
     assert!(!plan.contains("push pr"), "{plan}");
     assert!(!plan.contains("Not pushing pr"), "{plan}");
-    assert_eq!(
-        git(&s.repo, &["rev-parse", "pr"]),
-        before,
-        "dry run moved pr"
-    );
+    // child is planned against where pr will be, as the real run does.
+    assert!(plan.contains("rebase child onto pr"), "{plan}");
+    assert!(plan.contains("push child to origin"), "{plan}");
+    assert_eq!(s.local("pr"), before, "dry run moved pr");
+}
+
+#[test]
+fn dry_run_matches_the_real_run_when_main_moved_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    s.maintainer_pushes();
+    s.main_moves();
+    git(&s.repo, &["fetch", "-q", "origin"]);
+
+    let plan = wt_sync(&s.pr, &["-u", "-p", "-n"]);
+    assert!(plan.contains("rebase pr onto main"), "{plan}");
+    assert!(plan.contains("push pr to origin"), "{plan}");
+    assert!(plan.contains("push child to origin"), "{plan}");
+
+    let out = wt_sync(&s.pr, &["-u", "-p"]);
+    assert!(out.contains("Pushed pr"), "{out}");
+    assert!(out.contains("Pushed child"), "{out}");
 }
 
 #[test]
@@ -287,10 +394,101 @@ fn commit_dropped_locally_is_not_pulled_back() {
     commit_file(&s.pr, "oops.txt");
     git(&s.pr, &["push", "-q", "origin", "pr"]);
     git(&s.pr, &["reset", "-q", "--hard", "HEAD~1"]);
-    let mine = git(&s.repo, &["rev-parse", "pr"]);
+    let mine = s.local("pr");
 
     let out = wt_sync(&s.pr, &["-u", "-p"]);
     assert!(!out.contains("Fast-forwarded pr"), "{out}");
-    assert_eq!(git(&s.repo, &["rev-parse", "pr"]), mine, "{out}");
+    assert_eq!(s.local("pr"), mine, "{out}");
     assert_eq!(s.remote_pr(), mine, "{out}");
+}
+
+#[test]
+fn fast_forward_keeps_an_ignored_local_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // A personal config file, ignored locally; the maintainer starts
+    // tracking a file of that name.
+    let exclude = s.repo.join(".git/info/exclude");
+    std::fs::write(&exclude, "local.conf\n").unwrap();
+    std::fs::write(s.pr.join("local.conf"), "mine").unwrap();
+    s.maintainer_pushes_file("local.conf");
+
+    let out = wt_sync_fails(&s.pr, &["-u"]);
+    assert!(out.contains("Skipping pr: couldn't fast-forward"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(s.pr.join("local.conf")).unwrap(),
+        "mine",
+        "{out}"
+    );
+}
+
+#[test]
+fn prune_keeps_a_merged_branch_whose_remote_got_another_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // pr is merged into main; then a maintainer pushes a follow-up to it.
+    git(&s.repo, &["merge", "-q", "--ff-only", "pr"]);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    let theirs = s.maintainer_pushes();
+
+    // A dry run doesn't fetch, so fetch first, as the real run will.
+    git(&s.repo, &["fetch", "-q", "origin"]);
+    let plan = wt_sync(&s.repo, &["--all", "-u", "-P", "-n"]);
+    assert!(plan.contains("Not removing pr"), "{plan}");
+
+    let out = wt_sync(&s.repo, &["--all", "-u", "-P"]);
+    assert!(out.contains("Not removing pr"), "{out}");
+    assert_eq!(
+        s.remote_pr(),
+        theirs,
+        "maintainer's commit was deleted:\n{out}"
+    );
+    assert!(s.pr.exists(), "{out}");
+}
+
+#[test]
+fn renamed_remote_branch_is_pushed_after_an_amend() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // push.default=upstream: local topic is published as origin/published.
+    git(&s.repo, &["config", "push.default", "upstream"]);
+    let topic = s.root.join("wt-topic");
+    git(
+        &s.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "topic",
+            &topic.to_string_lossy(),
+            "main",
+        ],
+    );
+    commit_file(&topic, "topic.txt");
+    git(&topic, &["push", "-q", "origin", "topic:published"]);
+    git(&topic, &["branch", "-q", "-u", "origin/published"]);
+    git(&topic, &["commit", "-q", "--amend", "-m", "topic, amended"]);
+
+    let out = wt_sync(&topic, &["--push-only"]);
+    assert!(out.contains("Pushed topic"), "{out}");
+    assert_eq!(
+        git(&s.origin(), &["rev-parse", "published"]),
+        git(&s.repo, &["rev-parse", "topic"])
+    );
+}
+
+#[test]
+fn fork_fetch_sees_a_push_to_the_stack_remote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // A fork: main comes from upstream, the stack lives on origin.
+    git(&s.root, &["init", "-q", "--bare", "upstream.git"]);
+    git(&s.repo, &["remote", "add", "upstream", "../upstream.git"]);
+    git(&s.repo, &["push", "-q", "-u", "upstream", "main"]);
+    let theirs = s.maintainer_pushes();
+
+    let out = wt_sync(&s.repo, &["--all", "-u"]);
+    assert!(out.contains("Fast-forwarded pr"), "{out}");
+    assert_eq!(s.local("pr"), theirs, "{out}");
 }

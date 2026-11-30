@@ -105,7 +105,7 @@ fn conflicting_branch_is_skipped_and_the_rest_is_synced() {
     );
     assert!(text.contains("Rebased fine onto main"), "{text}");
     assert!(
-        text.contains("not rebased (conflicts or merge commits): on-stale, stale"),
+        text.contains("not rebased (conflicts, merge commits or remote changes): on-stale, stale"),
         "{text}"
     );
     // stale's worktree was never touched: same commit, no rebase in progress.

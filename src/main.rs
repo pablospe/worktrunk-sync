@@ -32,9 +32,12 @@ struct Cli {
     ///
     /// Like `git pull --ff-only` for the default branch: implies `--fetch`,
     /// then moves the local root (e.g. `main`) up to `origin/main` before the
-    /// stack is rebased onto it. Stacked branches are never touched. A root
-    /// that has diverged, has no upstream, or is checked out in a dirty
-    /// worktree is left alone with a warning.
+    /// stack is rebased onto it. A root that has diverged, has no upstream,
+    /// or is checked out in a dirty worktree is left alone with a warning.
+    ///
+    /// A stack branch someone else pushed to (a maintainer editing your PR)
+    /// is fast-forwarded to its remote branch the same way, before anything
+    /// is rebased onto it. Without `--pull` such a branch is skipped.
     #[arg(
         short = 'u',
         long,

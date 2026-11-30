@@ -1,0 +1,210 @@
+//! Where each branch pushes, and whether its remote branch holds commits the
+//! local branch never had.
+//!
+//! A stack branch's remote branch can move without us: a maintainer editing
+//! a PR pushes straight to it. Force-pushing the local branch then would drop
+//! their commits, and `--force-with-lease` alone doesn't stop that once a
+//! fetch has updated the remote-tracking ref. So before pushing (or rebasing,
+//! or deleting the remote branch) we classify the remote tip against
+//! everything the local branch ever pointed at.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use anyhow::{bail, Context};
+use worktrunk::git::Repository;
+
+/// Where a branch is pushed: git's own `@{push}`.
+#[derive(Debug, Clone)]
+pub struct PushDest {
+    pub remote: String,
+    /// Branch name on the remote (differs only with `push.default=upstream`).
+    pub remote_branch: String,
+    /// Full remote-tracking ref, `refs/remotes/<remote>/<remote_branch>`.
+    pub tracking: String,
+}
+
+impl PushDest {
+    /// `origin/pr`, for messages.
+    pub fn short(&self) -> String {
+        format!("{}/{}", self.remote, self.remote_branch)
+    }
+}
+
+/// A local branch's upstream and push destination.
+#[derive(Debug, Clone)]
+pub struct BranchRemote {
+    /// Short upstream name (`origin/main`), empty when there is none.
+    pub upstream: String,
+    /// `None` without an upstream, or when git has no single place to push
+    /// (a branch tracking another branch under `push.default=simple`).
+    pub push: Option<PushDest>,
+}
+
+/// Upstream and push destination of every local branch, in one git call.
+pub fn branch_remotes(repo: &Repository) -> HashMap<String, BranchRemote> {
+    let output = repo
+        .run_command(&[
+            "for-each-ref",
+            "--format=%(refname:strip=2)%00%(upstream:short)%00%(push)%00%(push:remotename)",
+            "refs/heads",
+        ])
+        .unwrap_or_default();
+    let mut found = HashMap::new();
+    for line in output.lines() {
+        let fields: Vec<&str> = line.split('\0').collect();
+        let [branch, upstream, push, remote] = fields[..] else {
+            continue;
+        };
+        let push = (!upstream.is_empty() && !remote.is_empty())
+            .then(|| push.strip_prefix(&format!("refs/remotes/{remote}/")))
+            .flatten()
+            .map(|remote_branch| PushDest {
+                remote: remote.to_string(),
+                remote_branch: remote_branch.to_string(),
+                tracking: push.to_string(),
+            });
+        found.insert(
+            branch.to_string(),
+            BranchRemote {
+                upstream: upstream.to_string(),
+                push,
+            },
+        );
+    }
+    found
+}
+
+/// How a local branch relates to its remote-tracking branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Relation {
+    Same,
+    /// The remote tip is an ancestor: a plain push fast-forwards it.
+    Ahead,
+    /// The branch was rewritten (rebased, amended, reset) from a tip it once
+    /// had: every remote commit is one the branch had. Safe to force-push.
+    Rewritten,
+    /// Strictly behind, with this many commits the branch never had.
+    Behind(usize),
+    /// Both sides have commits; the remote has this many the branch never
+    /// had. Someone else pushed; a force-push would drop their work.
+    Diverged(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteState {
+    /// The remote-tracking tip that was classified; pin it in the push lease.
+    pub remote_sha: String,
+    pub relation: Relation,
+}
+
+/// Compare `branch` with the remote-tracking ref `tracking` (a full ref).
+/// `Ok(None)` when the remote-tracking ref doesn't exist.
+///
+/// "Never had" is judged against the branch's reflog, plus `known_tips`
+/// (tips this run saw, so a rebase it just did counts even with reflogs off).
+pub fn remote_state(
+    repo: &Repository,
+    branch: &str,
+    tracking: &str,
+    known_tips: &[&str],
+) -> anyhow::Result<Option<RemoteState>> {
+    let Some(remote) = resolve(repo, tracking) else {
+        return Ok(None);
+    };
+    let local = resolve(repo, &format!("refs/heads/{branch}"))
+        .with_context(|| format!("branch {branch} not found"))?;
+    let relation = if local == remote {
+        Relation::Same
+    } else if repo.is_ancestor_by_sha(&remote, &local)? {
+        Relation::Ahead
+    } else {
+        let mut had = reflog(repo, branch);
+        had.push(local.clone());
+        had.extend(known_tips.iter().map(|t| t.to_string()));
+        match count_unreachable(repo, &remote, &had)? {
+            0 => Relation::Rewritten,
+            n if repo.is_ancestor_by_sha(&local, &remote)? => Relation::Behind(n),
+            n => Relation::Diverged(n),
+        }
+    };
+    Ok(Some(RemoteState {
+        remote_sha: remote,
+        relation,
+    }))
+}
+
+fn resolve(repo: &Repository, rev: &str) -> Option<String> {
+    repo.run_command(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{rev}^{{commit}}"),
+    ])
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+}
+
+/// Every commit `branch` has pointed at, newest first.
+fn reflog(repo: &Repository, branch: &str) -> Vec<String> {
+    repo.run_command(&[
+        "reflog",
+        "show",
+        "--format=%H",
+        &format!("refs/heads/{branch}"),
+    ])
+    .unwrap_or_default()
+    .lines()
+    .map(str::trim)
+    .filter(|l| !l.is_empty())
+    .map(str::to_owned)
+    .collect()
+}
+
+/// Commits reachable from `tip` but from none of `from`.
+///
+/// The list goes through stdin: a long-lived branch's reflog can hold
+/// thousands of entries, more than a command line takes.
+fn count_unreachable(repo: &Repository, tip: &str, from: &[String]) -> anyhow::Result<usize> {
+    let mut child = Command::new("git")
+        .args(["rev-list", "--count", "--stdin"])
+        .current_dir(repo.repo_path()?)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to run git rev-list")?;
+    let mut input = format!("{tip}\n");
+    for sha in from {
+        input.push('^');
+        input.push_str(sha);
+        input.push('\n');
+    }
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(input.as_bytes())?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!(
+            "git rev-list failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .context("unexpected git rev-list output")
+}
+
+/// "1 commit", "3 commits".
+pub fn commits(n: usize) -> String {
+    if n == 1 {
+        "1 commit".to_string()
+    } else {
+        format!("{n} commits")
+    }
+}
