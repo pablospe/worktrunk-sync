@@ -1233,3 +1233,66 @@ fn prune_keeps_the_remote_branch_when_the_targets_server_branch_is_gone() {
         "origin/child deleted:\n{out}"
     );
 }
+
+#[test]
+fn publish_never_replaces_an_existing_branch_it_rebased() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // Someone's release branch, one commit on main; we branch from it
+    // without tracking, then main moves and the sync rebases ours.
+    let theirs_wt = add_branch(&s, "theirs", "main");
+    git(&theirs_wt, &["push", "-q", "origin", "theirs:release"]);
+    git(&s.repo, &["fetch", "-q", "origin"]);
+    let release = s.root.join("wt-release");
+    git(
+        &s.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--no-track",
+            "-b",
+            "release",
+            &release.to_string_lossy(),
+            "origin/release",
+        ],
+    );
+    s.main_moves();
+    let release_on_server = git(&s.origin(), &["rev-parse", "release"]);
+
+    let (_, out) = run(&release, &["--publish"]);
+    assert_eq!(
+        git(&s.origin(), &["rev-parse", "release"]),
+        release_on_server,
+        "{out}"
+    );
+}
+
+#[test]
+fn publish_ignores_a_parent_push_url_that_isnt_a_remote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // `gh pr checkout` of a fork's PR: remote and pushRemote are URLs.
+    git(&s.root, &["init", "-q", "--bare", "contrib.git"]);
+    let url = s.root.join("contrib.git").to_string_lossy().to_string();
+    let contrib = add_branch(&s, "contrib", "main");
+    git(&contrib, &["push", "-q", &url, "contrib"]);
+    git(&s.repo, &["config", "branch.contrib.remote", &url]);
+    git(&s.repo, &["config", "branch.contrib.pushRemote", &url]);
+    git(
+        &s.repo,
+        &["config", "branch.contrib.merge", "refs/heads/contrib"],
+    );
+    add_branch(&s, "fix", "contrib");
+
+    let (_, out) = run(&contrib, &["--push-only", "--publish"]);
+    let in_fork = Command::new("git")
+        .args(["rev-parse", "--verify", "refs/heads/fix"])
+        .current_dir(s.root.join("contrib.git"))
+        .output()
+        .unwrap();
+    assert!(
+        !in_fork.status.success(),
+        "fix went to the fork URL:\n{out}"
+    );
+}

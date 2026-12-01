@@ -1777,7 +1777,14 @@ pub fn handle_sync(opts: SyncOptions) -> anyhow::Result<()> {
                 });
             let mut keep_note = None;
             let delete = if has_upstream && merged_upstream {
-                match remote_prune(&repo, &remotes, integrated_branch, &tree.root, &unfetched) {
+                match remote_prune(
+                    &repo,
+                    &remotes,
+                    integrated_branch,
+                    &tree.root,
+                    &unfetched,
+                    false,
+                ) {
                     RemotePrune::Delete(delete) => Some(delete),
                     RemotePrune::Keep(note) => {
                         keep_note = Some(note);
@@ -1873,7 +1880,7 @@ pub fn handle_sync(opts: SyncOptions) -> anyhow::Result<()> {
                 }
             } else if let Some(note) = keep_note {
                 eprintln!("{}", hint_message(note));
-            } else if has_upstream {
+            } else if has_upstream && !merged_upstream {
                 eprintln!(
                     "{}",
                     warning_message(cformat!(
@@ -1971,6 +1978,7 @@ fn remote_prune(
     integrated: &IntegratedBranch,
     root: &str,
     unfetched: &HashSet<String>,
+    dry_run: bool,
 ) -> RemotePrune {
     let branch = integrated.branch.as_str();
     let Some(dest) = remotes.get(branch).and_then(|r| r.push.as_ref()) else {
@@ -2032,7 +2040,8 @@ fn remote_prune(
     // can be stale (the server deleted or reset it, and the fetch didn't
     // prune). Before deleting the branch's only server copy, confirm the
     // server still has the target where we think it is.
-    if !integrated.target_upstream.is_empty() {
+    // A dry run doesn't touch the network; the real run checks.
+    if !dry_run && !integrated.target_upstream.is_empty() {
         let target_remote = remotes
             .get(&integrated.target)
             .map(|r| r.upstream_remote.as_str())
@@ -2681,7 +2690,17 @@ fn push_targets(
                                 ));
                                 continue;
                             }
-                            _ => Some(state.remote_sha),
+                            Relation::Ahead => Some(state.remote_sha),
+                            // A rewrite of it (even by this run's rebase) is
+                            // no proof it was ours: never force on publish.
+                            _ => {
+                                held.insert(branch);
+                                plan.held += 1;
+                                plan.notes.push(format!(
+                                    "Not publishing {branch}: {remote}/{branch} already exists and {branch} has been rewritten since, so publishing would replace it. If it's yours, push it with `git push -u --force-with-lease {remote} {branch}`."
+                                ));
+                                continue;
+                            }
                         },
                     };
                     plan.targets.push(PushTarget {
@@ -2809,6 +2828,8 @@ fn publish_remote(
     branch: &str,
     remotes: &HashMap<String, BranchRemote>,
 ) -> Option<String> {
+    let configured = repo.run_command(&["remote"]).unwrap_or_default();
+    let configured: Vec<&str> = configured.lines().map(str::trim).collect();
     let mut parent = tree.nodes.get(branch).and_then(|n| n.parent.as_deref());
     while let Some(p) = parent.filter(|p| *p != tree.root) {
         // A parent git pushes to a real remote. One with no push
@@ -2817,8 +2838,9 @@ fn publish_remote(
         // An explicit pushRemote (differing from where it pulls) counts too.
         if let Some(r) = remotes.get(p).filter(|r| {
             (r.push.is_some() || r.push_problem.is_some() || r.push_remote != r.upstream_remote)
-                && !r.push_remote.is_empty()
-                && r.push_remote != "."
+                // A configured remote, not `.` or a URL (`gh pr checkout`
+                // sets a fork's URL as pushRemote).
+                && configured.contains(&r.push_remote.as_str())
         }) {
             return Some(r.push_remote.clone());
         }
@@ -2898,6 +2920,7 @@ fn push_branches(
                     let created = out.lines().any(|line| line.starts_with('*'));
                     if !created {
                         held += 1;
+                        not_pushed.insert(branch);
                         eprintln!(
                             "{}",
                             warning_message(cformat!(
@@ -3131,6 +3154,7 @@ fn print_sync_plan(
                     integrated_branch,
                     &tree.root,
                     &HashSet::new(),
+                    true,
                 ) {
                     RemotePrune::Delete(delete) => Some(delete),
                     RemotePrune::Keep(note) => {
@@ -3167,7 +3191,7 @@ fn print_sync_plan(
                 eprintln!("    $ git branch -D {branch}");
                 if let Some(delete) = &delete {
                     eprintln!("    $ git {}", delete.args().join(" "));
-                } else if has_upstream && keep_note.is_none() {
+                } else if has_upstream && !*merged_upstream && keep_note.is_none() {
                     eprintln!("    # keep {prune_remote}/{branch}: merge not on the remote yet");
                 }
             }
