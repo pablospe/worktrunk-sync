@@ -1036,3 +1036,75 @@ fn push_only_dry_run_doesnt_warn_about_uncommitted_changes() {
     assert!(!plan.contains("would stop"), "{plan}");
     assert!(plan.contains("push pr to origin"), "{plan}");
 }
+
+#[test]
+fn branch_tracking_main_but_pushing_to_its_own_is_pruned_once_merged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // push.default=current: feat tracks origin/main, pushes to origin/feat.
+    git(&s.repo, &["config", "push.default", "current"]);
+    git(&s.repo, &["fetch", "-q", "origin"]);
+    let feat = s.root.join("wt-feat");
+    git(
+        &s.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--track",
+            "-b",
+            "feat",
+            &feat.to_string_lossy(),
+            "origin/main",
+        ],
+    );
+    commit_file(&feat, "feat.txt");
+    git(&feat, &["push", "-q", "origin", "feat"]);
+    git(&s.repo, &["merge", "-q", "--ff-only", "feat"]);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+
+    let out = wt_sync(&s.repo, &["--all", "-f", "-p", "-P"]);
+    assert!(out.contains("Removed integrated worktree feat"), "{out}");
+    assert!(!feat.exists(), "{out}");
+    let heads = git(
+        &s.origin(),
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    );
+    assert!(
+        !heads.lines().any(|h| h == "feat"),
+        "origin/feat not deleted:\n{out}"
+    );
+}
+
+#[test]
+fn prune_is_fine_when_the_server_already_deleted_the_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // GitHub merges pr and deletes its branch; our fetch doesn't prune, so
+    // origin/pr is stale.
+    git(&s.repo, &["merge", "-q", "--ff-only", "pr"]);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    git(&s.maintainer, &["push", "-q", "origin", "--delete", "pr"]);
+
+    let out = wt_sync(&s.repo, &["--all", "-u", "-P"]);
+    assert!(out.contains("Removed integrated worktree pr"), "{out}");
+    assert!(!out.contains("Failed to delete"), "{out}");
+    assert!(!s.pr.exists(), "{out}");
+}
+
+#[test]
+fn publish_wont_fast_forward_an_existing_remote_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // The server has a release branch no local branch pushes to.
+    git(&s.repo, &["push", "-q", "origin", "main:release"]);
+    let release_on_server = git(&s.origin(), &["rev-parse", "release"]);
+    add_branch(&s, "release", "main");
+
+    let (_, out) = run(&s.repo, &["--all", "--push-only", "--publish"]);
+    assert_eq!(
+        git(&s.origin(), &["rev-parse", "release"]),
+        release_on_server,
+        "{out}"
+    );
+}

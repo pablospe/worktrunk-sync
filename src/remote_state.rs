@@ -39,6 +39,8 @@ pub struct BranchRemote {
     pub upstream: String,
     /// Full upstream ref (`refs/remotes/origin/main`), empty when none.
     pub upstream_ref: String,
+    /// The remote the upstream comes from (`.` for a local branch).
+    pub upstream_remote: String,
     /// The remote git pushes this branch to (`%(push:remotename)`), even
     /// when the server branch can't be pinned down: a new branch stacked on
     /// this one is published there.
@@ -56,7 +58,7 @@ pub fn branch_remotes(repo: &Repository) -> HashMap<String, BranchRemote> {
     let output = repo
         .run_command(&[
             "for-each-ref",
-            "--format=%(refname:strip=2)%00%(upstream:short)%00%(upstream)%00%(push)%00%(push:remotename)",
+            "--format=%(refname:strip=2)%00%(upstream:short)%00%(upstream)%00%(upstream:remotename)%00%(push)%00%(push:remotename)",
             "refs/heads",
         ])
         .unwrap_or_default();
@@ -64,7 +66,7 @@ pub fn branch_remotes(repo: &Repository) -> HashMap<String, BranchRemote> {
     let mut found = HashMap::new();
     for line in output.lines() {
         let fields: Vec<&str> = line.split('\0').collect();
-        let [branch, upstream, upstream_ref, push, remote] = fields[..] else {
+        let [branch, upstream, upstream_ref, upstream_remote, push, remote] = fields[..] else {
             continue;
         };
         let (mut dest, mut problem) = (None, None);
@@ -97,6 +99,7 @@ pub fn branch_remotes(repo: &Repository) -> HashMap<String, BranchRemote> {
             BranchRemote {
                 upstream: upstream.to_string(),
                 upstream_ref: upstream_ref.to_string(),
+                upstream_remote: upstream_remote.to_string(),
                 push_remote: remote.to_string(),
                 push: dest,
                 push_problem: problem,
