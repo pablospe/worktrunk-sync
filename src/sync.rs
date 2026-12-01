@@ -2628,80 +2628,35 @@ fn push_targets(
                                 .as_ref()
                                 .is_some_and(|d| d.remote == remote && d.remote_branch == branch)
                         });
-                    // Pushed before without `-u`, the remote branch exists:
-                    // check it like any other push before setting upstream.
+                    if taken {
+                        held.insert(branch);
+                        plan.held += 1;
+                        plan.notes.push(format!(
+                            "Not publishing {branch}: {remote}/{branch} is already another branch's. Publish it under another name with `git push -u {remote} {branch}:<name>`."
+                        ));
+                        continue;
+                    }
+                    // The one case that takes over an existing remote branch:
+                    // an earlier push of this branch (without `-u`) that it
+                    // has since built on, so a plain fast-forward. Proof: the
+                    // remote tip is an older commit of the branch's own, not
+                    // one of `main`'s. Anything else, including a stale
+                    // tracking ref of a branch the server deleted, publishes
+                    // with the absence lease: the server refuses if the
+                    // branch is really there, and `--porcelain` catches one
+                    // already at this very commit.
                     let tracking = format!("refs/remotes/{remote}/{branch}");
-                    let state = if taken {
-                        None
-                    } else {
-                        Some(remote_state(repo, branch, &tracking, &[], &[]))
-                    };
-                    let expected = match state {
-                        None => {
-                            held.insert(branch);
-                            plan.held += 1;
-                            plan.notes.push(format!(
-                                "Not publishing {branch}: {remote}/{branch} is already another branch's. Publish it under another name with `git push -u {remote} {branch}:<name>`."
-                            ));
-                            continue;
+                    let expected = match remote_state(repo, branch, &tracking, &[], &[]) {
+                        Ok(Some(state))
+                            if state.relation == Relation::Ahead
+                                && !root.iter().any(|tip| {
+                                    repo.is_ancestor_by_sha(&state.remote_sha, tip)
+                                        .unwrap_or(true)
+                                }) =>
+                        {
+                            Some(state.remote_sha)
                         }
-                        Some(Err(e)) => {
-                            held.insert(branch);
-                            plan.held += 1;
-                            plan.notes.push(format!(
-                                "Not publishing {branch}: couldn't compare it with {remote}/{branch}: {e}"
-                            ));
-                            continue;
-                        }
-                        Some(Ok(None)) => None,
-                        Some(Ok(Some(state))) => match state.relation {
-                            Relation::Behind(n) | Relation::Diverged(n) => {
-                                held.insert(branch);
-                                plan.held += 1;
-                                plan.notes.push(behind_note(
-                                    branch,
-                                    &format!("{remote}/{branch}"),
-                                    &state.relation,
-                                    n,
-                                ));
-                                continue;
-                            }
-                            // Only proof the remote branch is this one's: it
-                            // holds an older commit of the branch's own. One at
-                            // the very same commit, or sitting on `main`'s
-                            // commits, could be anyone's.
-                            Relation::Same => {
-                                held.insert(branch);
-                                plan.held += 1;
-                                plan.notes.push(format!(
-                                    "Not publishing {branch}: {remote}/{branch} already exists at the same commit, so it may be someone else's. If it's yours, run `git branch -u {remote}/{branch} {branch}`."
-                                ));
-                                continue;
-                            }
-                            _ if root.iter().any(|tip| {
-                                repo.is_ancestor_by_sha(&state.remote_sha, tip)
-                                    .unwrap_or(true)
-                            }) =>
-                            {
-                                held.insert(branch);
-                                plan.held += 1;
-                                plan.notes.push(format!(
-                                    "Not publishing {branch}: {remote}/{branch} already exists with none of {branch}'s commits, so it may be someone else's. Publish under another name with `git push -u {remote} {branch}:<name>`."
-                                ));
-                                continue;
-                            }
-                            Relation::Ahead => Some(state.remote_sha),
-                            // A rewrite of it (even by this run's rebase) is
-                            // no proof it was ours: never force on publish.
-                            _ => {
-                                held.insert(branch);
-                                plan.held += 1;
-                                plan.notes.push(format!(
-                                    "Not publishing {branch}: {remote}/{branch} already exists and {branch} has been rewritten since, so publishing would replace it. If it's yours, push it with `git push -u --force-with-lease {remote} {branch}`."
-                                ));
-                                continue;
-                            }
-                        },
+                        _ => None,
                     };
                     plan.targets.push(PushTarget {
                         branch: branch.to_string(),

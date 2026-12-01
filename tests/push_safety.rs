@@ -1146,7 +1146,7 @@ fn publish_holds_a_branch_whose_remote_got_someone_elses_commit() {
     let theirs = git(&s.origin(), &["rev-parse", "feat"]);
 
     let out = wt_sync_fails(&feat, &["--publish", "--push-only"]);
-    assert!(out.contains("Not pushing feat"), "{out}");
+    assert!(out.contains("Failed to push feat"), "{out}");
     assert_eq!(git(&s.origin(), &["rev-parse", "feat"]), theirs, "{out}");
 }
 
@@ -1295,4 +1295,26 @@ fn publish_ignores_a_parent_push_url_that_isnt_a_remote() {
         !in_fork.status.success(),
         "fix went to the fork URL:\n{out}"
     );
+}
+
+#[test]
+fn publish_reuses_a_name_whose_old_branch_the_server_deleted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // An old fix was pushed, squash-merged and deleted on the server; the
+    // stale origin/fix stays, as git fetch doesn't prune by default.
+    let old = add_branch(&s, "fix", "main");
+    git(&old, &["push", "-q", "-u", "origin", "fix"]);
+    git(&s.maintainer, &["push", "-q", "origin", "--delete", "fix"]);
+    git(
+        &s.repo,
+        &["worktree", "remove", "--force", &old.to_string_lossy()],
+    );
+    git(&s.repo, &["branch", "-q", "-D", "fix"]);
+    // A new fix, from main.
+    let new = add_branch(&s, "fix", "main");
+
+    let out = wt_sync(&new, &["--publish"]);
+    assert!(out.contains("Published fix"), "{out}");
+    assert_eq!(git(&s.origin(), &["rev-parse", "fix"]), s.local("fix"));
 }
