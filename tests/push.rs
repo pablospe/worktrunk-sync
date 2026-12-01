@@ -32,6 +32,11 @@ fn wt_sync(dir: &Path, args: &[&str]) -> String {
         .args(args)
         .current_dir(dir)
         .env("NO_COLOR", "1")
+        // wt-sync rebases, and CI has no git identity configured.
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@test.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@test.com")
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .expect("failed to run wt-sync");
@@ -184,6 +189,8 @@ fn fork_with_unpushed_branches(root: &Path) -> std::path::PathBuf {
 fn push_names_the_branches_it_leaves_local() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = fork_with_unpushed_branches(tmp.path());
+    // A new commit on a, so it has something to push.
+    commit_file(&tmp.path().join("wt-a"), "a2.txt");
 
     let plan = wt_sync(&repo, &["--all", "--push", "-n"]);
     assert!(plan.contains("push a to origin"), "{plan}");
@@ -205,7 +212,12 @@ fn publish_pushes_new_branches_to_the_stack_remote_not_the_forks_upstream() {
 
     let plan = wt_sync(&repo, &["--all", "--publish", "-n", "-v"]);
     assert!(plan.contains("publish b to origin"), "{plan}");
-    assert!(plan.contains("$ git push -u origin b"), "{plan}");
+    assert!(
+        plan.contains(
+            "$ git push --porcelain --force-with-lease=refs/heads/b: origin refs/heads/b:refs/heads/b"
+        ),
+        "{plan}"
+    );
     assert!(plan.contains("publish c to origin"), "{plan}");
 
     let out = wt_sync(&repo, &["--all", "--publish"]);

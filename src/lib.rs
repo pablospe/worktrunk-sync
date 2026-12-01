@@ -4,5 +4,6 @@
 mod gh_stack;
 #[doc(hidden)]
 pub mod parent_infer;
+mod remote_state;
 #[doc(hidden)]
 pub mod sync;
