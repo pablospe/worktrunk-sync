@@ -39,11 +39,16 @@ pub struct BranchRemote {
     pub upstream: String,
     /// Full upstream ref (`refs/remotes/origin/main`), empty when none.
     pub upstream_ref: String,
+    /// The remote git pushes this branch to (`%(push:remotename)`), even
+    /// when the server branch can't be pinned down: a new branch stacked on
+    /// this one is published there.
+    pub push_remote: String,
     /// `None` without an upstream, or when git has no single place to push
     /// (a branch tracking another branch under `push.default=simple`), or
-    /// when the remote's fetch refspec isn't the standard one, so the
-    /// remote-tracking ref doesn't name the server branch.
+    /// when the remote-tracking ref can't be mapped back to exactly one
+    /// server branch (then `push_problem` says why).
     pub push: Option<PushDest>,
+    pub push_problem: Option<String>,
 }
 
 /// Upstream and push destination of every local branch, in one git call.
@@ -55,41 +60,56 @@ pub fn branch_remotes(repo: &Repository) -> HashMap<String, BranchRemote> {
             "refs/heads",
         ])
         .unwrap_or_default();
-    let standard = standard_remotes(repo);
+    let refspecs = fetch_refspecs(repo);
     let mut found = HashMap::new();
     for line in output.lines() {
         let fields: Vec<&str> = line.split('\0').collect();
         let [branch, upstream, upstream_ref, push, remote] = fields[..] else {
             continue;
         };
-        let push = (!upstream.is_empty() && standard.iter().any(|r| r == remote))
-            .then(|| push.strip_prefix(&format!("refs/remotes/{remote}/")))
-            .flatten()
-            .map(|remote_branch| PushDest {
-                remote: remote.to_string(),
-                remote_branch: remote_branch.to_string(),
-                tracking: push.to_string(),
-            });
+        let (mut dest, mut problem) = (None, None);
+        if !upstream.is_empty() && !remote.is_empty() && push.starts_with("refs/remotes/") {
+            let sources = server_branches(refspecs.get(remote).map_or(&[][..], |r| &r[..]), push);
+            match sources.as_slice() {
+                [source] => match source.strip_prefix("refs/heads/") {
+                    Some(remote_branch) => {
+                        dest = Some(PushDest {
+                            remote: remote.to_string(),
+                            remote_branch: remote_branch.to_string(),
+                            tracking: push.to_string(),
+                        })
+                    }
+                    None => {
+                        problem = Some(format!(
+                        "{remote}'s fetch refspecs map {push} from {source}, which isn't a branch"
+                    ))
+                    }
+                },
+                _ => {
+                    problem = Some(format!(
+                        "{remote}'s fetch refspecs don't map {push} to exactly one of its branches"
+                    ))
+                }
+            }
+        }
         found.insert(
             branch.to_string(),
             BranchRemote {
                 upstream: upstream.to_string(),
                 upstream_ref: upstream_ref.to_string(),
-                push,
+                push_remote: remote.to_string(),
+                push: dest,
+                push_problem: problem,
             },
         );
     }
     found
 }
 
-/// Remotes fetched with the standard refspec, `refs/heads/*` to
-/// `refs/remotes/<name>/*`: only for those does `refs/remotes/<name>/x`
-/// mean the server's branch `x`. Under a custom mapping it could be any
-/// server branch, and pushing or deleting by that name would hit the wrong
-/// one.
-fn standard_remotes(repo: &Repository) -> Vec<String> {
-    // remote name -> whether every fetch refspec it has is the standard one
-    let mut remotes: HashMap<String, bool> = HashMap::new();
+/// Each remote's fetch refspecs as `(source, destination)`, negative ones
+/// left out.
+fn fetch_refspecs(repo: &Repository) -> HashMap<String, Vec<(String, String)>> {
+    let mut refspecs: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let config = repo
         .run_command(&["config", "--get-regexp", r"^remote\..*\.fetch$"])
         .unwrap_or_default();
@@ -104,13 +124,39 @@ fn standard_remotes(repo: &Repository) -> Vec<String> {
             continue;
         };
         let refspec = refspec.trim().trim_start_matches('+');
-        let standard = refspec == format!("refs/heads/*:refs/remotes/{name}/*");
-        *remotes.entry(name.to_string()).or_insert(true) &= standard;
+        if refspec.starts_with('^') {
+            continue;
+        }
+        if let Some((src, dst)) = refspec.split_once(':') {
+            refspecs
+                .entry(name.to_string())
+                .or_default()
+                .push((src.to_string(), dst.to_string()));
+        }
     }
-    remotes
-        .into_iter()
-        .filter_map(|(name, standard)| standard.then_some(name))
-        .collect()
+    refspecs
+}
+
+/// The server refs `refspecs` fetch into the remote-tracking ref `tracking`.
+///
+/// Only when that is exactly one server branch does `tracking` stand for
+/// it; with a custom mapping, `refs/remotes/origin/topic` may well be the
+/// server's `release`, and pushing or deleting `topic` would hit the wrong
+/// branch.
+fn server_branches(refspecs: &[(String, String)], tracking: &str) -> Vec<String> {
+    let mut sources: Vec<String> = refspecs
+        .iter()
+        .filter_map(|(src, dst)| match dst.split_once('*') {
+            Some((prefix, suffix)) => {
+                let middle = tracking.strip_prefix(prefix)?.strip_suffix(suffix)?;
+                Some(src.replacen('*', middle, 1))
+            }
+            None => (dst == tracking).then(|| src.clone()),
+        })
+        .collect();
+    sources.sort();
+    sources.dedup();
+    sources
 }
 
 /// How a local branch relates to its remote-tracking branch.
@@ -310,5 +356,67 @@ pub fn commits(n: usize) -> String {
         "1 commit".to_string()
     } else {
         format!("{n} commits")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::server_branches;
+
+    fn specs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(s, d)| (s.to_string(), d.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn standard_refspec_maps_a_branch() {
+        let r = specs(&[("refs/heads/*", "refs/remotes/origin/*")]);
+        assert_eq!(
+            server_branches(&r, "refs/remotes/origin/pr"),
+            ["refs/heads/pr"]
+        );
+    }
+
+    #[test]
+    fn extra_refspecs_elsewhere_change_nothing() {
+        let r = specs(&[
+            ("refs/heads/*", "refs/remotes/origin/*"),
+            ("refs/pull/*/head", "refs/remotes/origin/pr/*"),
+        ]);
+        assert_eq!(
+            server_branches(&r, "refs/remotes/origin/feat"),
+            ["refs/heads/feat"]
+        );
+        // ...but a branch named like a PR ref is ambiguous.
+        assert_eq!(server_branches(&r, "refs/remotes/origin/pr/7").len(), 2);
+    }
+
+    #[test]
+    fn single_branch_clone_maps_only_its_branch() {
+        let r = specs(&[("refs/heads/main", "refs/remotes/origin/main")]);
+        assert_eq!(
+            server_branches(&r, "refs/remotes/origin/main"),
+            ["refs/heads/main"]
+        );
+        assert!(server_branches(&r, "refs/remotes/origin/pr").is_empty());
+    }
+
+    #[test]
+    fn custom_mapping_onto_the_same_ref_is_ambiguous() {
+        let r = specs(&[
+            ("refs/heads/*", "refs/remotes/origin/*"),
+            ("refs/heads/release", "refs/remotes/origin/topic"),
+        ]);
+        assert_eq!(server_branches(&r, "refs/remotes/origin/topic").len(), 2);
+    }
+
+    #[test]
+    fn renamed_mapping_names_the_server_branch() {
+        let r = specs(&[("refs/heads/*", "refs/remotes/origin/heads/*")]);
+        assert_eq!(
+            server_branches(&r, "refs/remotes/origin/heads/pr"),
+            ["refs/heads/pr"]
+        );
     }
 }

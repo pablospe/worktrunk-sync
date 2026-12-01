@@ -815,10 +815,12 @@ fn amend_after_the_reflog_expired_is_still_pushed() {
 }
 
 #[test]
-fn remote_with_a_custom_fetch_mapping_is_not_pushed_to() {
+fn branch_whose_tracking_ref_maps_two_server_branches_is_not_pushed() {
     let tmp = tempfile::tempdir().unwrap();
     let s = setup(tmp.path());
-    // origin/pr no longer necessarily means the server's pr.
+    let topic = add_branch(&s, "topic", "main");
+    git(&topic, &["push", "-q", "-u", "origin", "topic"]);
+    // origin/topic may now be the server's release as well as its topic.
     git(
         &s.repo,
         &[
@@ -828,12 +830,20 @@ fn remote_with_a_custom_fetch_mapping_is_not_pushed_to() {
             "+refs/heads/release:refs/remotes/origin/topic",
         ],
     );
-    commit_file(&s.pr, "pr2.txt");
-    let pr_on_server = s.remote_pr();
+    commit_file(&topic, "topic2.txt");
+    let topic_on_server = git(&s.origin(), &["rev-parse", "topic"]);
 
+    let out = wt_sync_fails(&topic, &["--push-only"]);
+    assert!(out.contains("Not pushing topic"), "{out}");
+    assert_eq!(
+        git(&s.origin(), &["rev-parse", "topic"]),
+        topic_on_server,
+        "{out}"
+    );
+    // Branches whose own mapping is unambiguous are unaffected.
+    commit_file(&s.pr, "pr2.txt");
     let (_, out) = run(&s.pr, &["--push-only"]);
-    assert!(out.contains("Not pushing pr"), "{out}");
-    assert_eq!(s.remote_pr(), pr_on_server, "{out}");
+    assert!(out.contains("Pushed pr"), "{out}");
 }
 
 #[test]
@@ -889,4 +899,140 @@ fn rejected_push_blocks_pushes_further_up_even_past_an_unchanged_one() {
         leaf_on_server,
         "{out}"
     );
+}
+
+#[test]
+fn extra_fetch_refspecs_for_other_refs_dont_stop_pushes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // The common "fetch GitHub PRs" refspec, and a negative one.
+    git(
+        &s.repo,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/pull/*/head:refs/remotes/origin/pull/*",
+        ],
+    );
+    git(
+        &s.repo,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "^refs/heads/dependabot/*",
+        ],
+    );
+    commit_file(&s.pr, "pr2.txt");
+
+    let out = wt_sync(&s.pr, &["--push-only"]);
+    assert!(out.contains("Pushed pr"), "{out}");
+    assert_eq!(s.remote_pr(), s.local("pr"));
+}
+
+#[test]
+fn single_branch_clone_holds_branches_it_cant_map() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // Only main is fetched: origin/pr no longer stands for the server's pr.
+    git(
+        &s.repo,
+        &[
+            "config",
+            "--replace-all",
+            "remote.origin.fetch",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
+    );
+    commit_file(&s.pr, "pr2.txt");
+    let pr_on_server = s.remote_pr();
+
+    // git itself then sees no upstream for pr: not pushed.
+    let (_, out) = run(&s.pr, &["--push-only"]);
+    assert!(out.contains("Not pushing pr"), "{out}");
+    assert_eq!(s.remote_pr(), pr_on_server, "{out}");
+}
+
+#[test]
+fn branch_pushing_to_a_remote_main_is_held_even_if_main_tracks_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    git(&s.repo, &["branch", "--unset-upstream", "main"]);
+    git(&s.repo, &["config", "push.default", "upstream"]);
+    let feat = s.root.join("wt-feat");
+    git(
+        &s.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--track",
+            "-b",
+            "feat",
+            &feat.to_string_lossy(),
+            "origin/main",
+        ],
+    );
+    commit_file(&feat, "feat.txt");
+    let main_on_server = git(&s.origin(), &["rev-parse", "main"]);
+
+    let (_, out) = run(&feat, &["--push-only"]);
+    assert!(out.contains("Not pushing feat"), "{out}");
+    assert_eq!(
+        git(&s.origin(), &["rev-parse", "main"]),
+        main_on_server,
+        "{out}"
+    );
+}
+
+#[test]
+fn publish_wont_take_a_remote_branch_another_branch_uses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // pr publishes as origin/release; a new branch is named release.
+    git(&s.repo, &["config", "push.default", "upstream"]);
+    git(&s.pr, &["push", "-q", "origin", "pr:release"]);
+    git(&s.pr, &["branch", "-q", "-u", "origin/release"]);
+    let release = add_branch(&s, "release", "pr");
+    let _ = release;
+    let release_on_server = git(&s.origin(), &["rev-parse", "release"]);
+
+    let (_, out) = run(&s.pr, &["--push-only", "--publish", "--all"]);
+    assert!(out.contains("Not publishing release"), "{out}");
+    assert_eq!(
+        git(&s.origin(), &["rev-parse", "release"]),
+        release_on_server,
+        "{out}"
+    );
+}
+
+#[test]
+fn merged_branch_on_a_remote_that_failed_to_fetch_is_not_pruned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // pr lives on a fork that is offline; it looks merged into main.
+    git(&s.root, &["init", "-q", "--bare", "fork.git"]);
+    git(&s.repo, &["remote", "add", "fork", "../fork.git"]);
+    git(&s.pr, &["push", "-q", "-u", "fork", "pr"]);
+    git(&s.repo, &["merge", "-q", "--ff-only", "pr"]);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+    std::fs::rename(s.root.join("fork.git"), s.root.join("fork-offline.git")).unwrap();
+
+    let out = wt_sync_fails(&s.repo, &["--all", "-u", "-P"]);
+    assert!(out.contains("Could not fetch fork"), "{out}");
+    assert!(s.pr.exists(), "pr was pruned:\n{out}");
+    git(&s.repo, &["rev-parse", "--verify", "refs/heads/pr"]);
+}
+
+#[test]
+fn push_only_dry_run_doesnt_warn_about_uncommitted_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    commit_file(&s.pr, "pr2.txt");
+    std::fs::write(s.pr.join("pr.txt"), "edited").unwrap();
+
+    let plan = wt_sync(&s.pr, &["--push-only", "-n"]);
+    assert!(!plan.contains("would stop"), "{plan}");
+    assert!(plan.contains("push pr to origin"), "{plan}");
 }
