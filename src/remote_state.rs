@@ -37,8 +37,12 @@ impl PushDest {
 pub struct BranchRemote {
     /// Short upstream name (`origin/main`), empty when there is none.
     pub upstream: String,
+    /// Full upstream ref (`refs/remotes/origin/main`), empty when none.
+    pub upstream_ref: String,
     /// `None` without an upstream, or when git has no single place to push
-    /// (a branch tracking another branch under `push.default=simple`).
+    /// (a branch tracking another branch under `push.default=simple`), or
+    /// when the remote's fetch refspec isn't the standard one, so the
+    /// remote-tracking ref doesn't name the server branch.
     pub push: Option<PushDest>,
 }
 
@@ -47,17 +51,18 @@ pub fn branch_remotes(repo: &Repository) -> HashMap<String, BranchRemote> {
     let output = repo
         .run_command(&[
             "for-each-ref",
-            "--format=%(refname:strip=2)%00%(upstream:short)%00%(push)%00%(push:remotename)",
+            "--format=%(refname:strip=2)%00%(upstream:short)%00%(upstream)%00%(push)%00%(push:remotename)",
             "refs/heads",
         ])
         .unwrap_or_default();
+    let standard = standard_remotes(repo);
     let mut found = HashMap::new();
     for line in output.lines() {
         let fields: Vec<&str> = line.split('\0').collect();
-        let [branch, upstream, push, remote] = fields[..] else {
+        let [branch, upstream, upstream_ref, push, remote] = fields[..] else {
             continue;
         };
-        let push = (!upstream.is_empty() && !remote.is_empty())
+        let push = (!upstream.is_empty() && standard.iter().any(|r| r == remote))
             .then(|| push.strip_prefix(&format!("refs/remotes/{remote}/")))
             .flatten()
             .map(|remote_branch| PushDest {
@@ -69,11 +74,43 @@ pub fn branch_remotes(repo: &Repository) -> HashMap<String, BranchRemote> {
             branch.to_string(),
             BranchRemote {
                 upstream: upstream.to_string(),
+                upstream_ref: upstream_ref.to_string(),
                 push,
             },
         );
     }
     found
+}
+
+/// Remotes fetched with the standard refspec, `refs/heads/*` to
+/// `refs/remotes/<name>/*`: only for those does `refs/remotes/<name>/x`
+/// mean the server's branch `x`. Under a custom mapping it could be any
+/// server branch, and pushing or deleting by that name would hit the wrong
+/// one.
+fn standard_remotes(repo: &Repository) -> Vec<String> {
+    // remote name -> whether every fetch refspec it has is the standard one
+    let mut remotes: HashMap<String, bool> = HashMap::new();
+    let config = repo
+        .run_command(&["config", "--get-regexp", r"^remote\..*\.fetch$"])
+        .unwrap_or_default();
+    for line in config.lines() {
+        let Some((key, refspec)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some(name) = key
+            .strip_prefix("remote.")
+            .and_then(|k| k.strip_suffix(".fetch"))
+        else {
+            continue;
+        };
+        let refspec = refspec.trim().trim_start_matches('+');
+        let standard = refspec == format!("refs/heads/*:refs/remotes/{name}/*");
+        *remotes.entry(name.to_string()).or_insert(true) &= standard;
+    }
+    remotes
+        .into_iter()
+        .filter_map(|(name, standard)| standard.then_some(name))
+        .collect()
 }
 
 /// How a local branch relates to its remote-tracking branch.
@@ -102,15 +139,17 @@ pub struct RemoteState {
 /// Compare `branch` with the remote-tracking ref `tracking` (a full ref).
 /// `Ok(None)` when the remote-tracking ref doesn't exist.
 ///
-/// "Never had" is judged against the branch's reflog, plus `known_tips`:
-/// tips this run saw (so a rebase it just did counts even with reflogs off),
-/// and the root branch's local and upstream tips (commits already on `main`,
-/// as a GitHub "Update branch" merge brings in, are nobody's lost work).
+/// "Never had" is judged against the branch's own history only: its reflog,
+/// plus `own_tips`, tips this run saw it at (so a rebase it just did counts
+/// even with reflogs off). `uncounted` (the root's tips) only keeps commits
+/// already on `main` out of the count shown to the user; it never proves a
+/// rewrite, or a branch that pushes to `main` could overwrite it.
 pub fn remote_state(
     repo: &Repository,
     branch: &str,
     tracking: &str,
-    known_tips: &[&str],
+    own_tips: &[&str],
+    uncounted: &[&str],
 ) -> anyhow::Result<Option<RemoteState>> {
     let Some(remote) = resolve(repo, tracking) else {
         return Ok(None);
@@ -124,11 +163,17 @@ pub fn remote_state(
     } else {
         let mut had = reflog(repo, branch);
         had.push(local.clone());
-        had.extend(known_tips.iter().map(|t| t.to_string()));
-        match count_unreachable(repo, &remote, &had)? {
-            0 => Relation::Rewritten,
-            n if repo.is_ancestor_by_sha(&local, &remote)? => Relation::Behind(n),
-            n => Relation::Diverged(n),
+        had.extend(own_tips.iter().map(|t| t.to_string()));
+        if count_unreachable(repo, &remote, &had)? == 0 {
+            Relation::Rewritten
+        } else {
+            had.extend(uncounted.iter().map(|t| t.to_string()));
+            let n = count_unreachable(repo, &remote, &had)?.max(1);
+            if repo.is_ancestor_by_sha(&local, &remote)? {
+                Relation::Behind(n)
+            } else {
+                Relation::Diverged(n)
+            }
         }
     };
     Ok(Some(RemoteState {
@@ -149,23 +194,45 @@ fn resolve(repo: &Repository, rev: &str) -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
-/// Every commit `branch` has pointed at, newest first.
+/// Every commit `branch` has pointed at.
 ///
-/// `rev-list --walk-reflogs` is plumbing: unlike `reflog show`, it prints
-/// bare SHAs whatever the user's log config (`log.showSignature` would add
-/// verification lines).
+/// Read from the reflog file itself, which records each update's old and
+/// new value: the oldest surviving entry's old value is a tip too, and
+/// `rev-list --walk-reflogs` leaves it out. Bare SHAs, whatever the user's
+/// log config (`reflog show` honors `log.showSignature`). Repos without a
+/// reflog file (the reftable backend) fall back to `--walk-reflogs`.
 fn reflog(repo: &Repository, branch: &str) -> Vec<String> {
-    repo.run_command(&[
-        "rev-list",
-        "--walk-reflogs",
-        &format!("refs/heads/{branch}"),
-    ])
-    .unwrap_or_default()
-    .lines()
-    .map(str::trim)
-    .filter(|l| !l.is_empty())
-    .map(str::to_owned)
-    .collect()
+    let file = repo
+        .run_command(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .ok()
+        .map(|dir| {
+            std::path::PathBuf::from(dir.trim())
+                .join("logs/refs/heads")
+                .join(branch)
+        })
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    let shas: Vec<String> = match file {
+        Some(log) => log
+            .lines()
+            .flat_map(|line| line.split_whitespace().take(2))
+            .map(str::to_owned)
+            .collect(),
+        None => repo
+            .run_command(&[
+                "rev-list",
+                "--walk-reflogs",
+                &format!("refs/heads/{branch}"),
+            ])
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect(),
+    };
+    shas.into_iter()
+        .map(|s| s.trim().to_string())
+        // A branch's creation has an all-zero old value.
+        .filter(|s| !s.is_empty() && s.bytes().any(|b| b != b'0'))
+        .collect()
 }
 
 /// Commits reachable from `tip` but from none of `from`.
@@ -174,7 +241,8 @@ fn reflog(repo: &Repository, branch: &str) -> Vec<String> {
 /// thousands of entries, more than a command line takes.
 fn count_unreachable(repo: &Repository, tip: &str, from: &[String]) -> anyhow::Result<usize> {
     let mut child = Command::new("git")
-        .args(["rev-list", "--count", "--stdin"])
+        // Old reflog entries can name commits gc has since dropped.
+        .args(["rev-list", "--count", "--ignore-missing", "--stdin"])
         .current_dir(repo.repo_path()?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

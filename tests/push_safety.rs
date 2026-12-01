@@ -586,7 +586,7 @@ fn push_only_does_not_push_a_child_of_a_held_branch() {
 
     let out = wt_sync_fails(&s.pr, &["--push-only"]);
     assert!(
-        out.contains("Not pushing child: its parent pr isn't pushed"),
+        out.contains("Not pushing child: pr, below it in the stack, isn't pushed"),
         "{out}"
     );
     assert_eq!(s.remote_child(), child_before, "{out}");
@@ -656,4 +656,237 @@ fn pushes_name_both_refs_in_full() {
     let out = wt_sync(&s.pr, &["-p"]);
     assert!(out.contains("Pushed pr"), "{out}");
     assert_eq!(s.remote_pr(), s.local("pr"));
+}
+
+/// Adds a worktree for a new branch `name` off `base`, with one commit.
+fn add_branch(s: &Setup, name: &str, base: &str) -> PathBuf {
+    let dir = s.root.join(format!("wt-{name}"));
+    git(
+        &s.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            name,
+            &dir.to_string_lossy(),
+            base,
+        ],
+    );
+    commit_file(&dir, &format!("{name}.txt"));
+    dir
+}
+
+#[test]
+fn branch_that_pushes_to_main_never_overwrites_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // push.default=upstream, and a branch started from origin/main: git
+    // would push it to main itself.
+    git(&s.repo, &["config", "push.default", "upstream"]);
+    git(&s.repo, &["fetch", "-q", "origin"]);
+    let feat = s.root.join("wt-feat");
+    git(
+        &s.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            &feat.to_string_lossy(),
+            "origin/main",
+        ],
+    );
+    commit_file(&feat, "feat.txt");
+    // Someone else moves main on the server.
+    git(&s.maintainer, &["fetch", "-q", "origin"]);
+    git(
+        &s.maintainer,
+        &["checkout", "-q", "-B", "main", "origin/main"],
+    );
+    commit_file(&s.maintainer, "theirs-on-main.txt");
+    git(&s.maintainer, &["push", "-q", "origin", "main"]);
+    let main_on_server = git(&s.origin(), &["rev-parse", "main"]);
+
+    let (_, out) = run(&feat, &["-f", "-p"]);
+    assert_eq!(
+        git(&s.origin(), &["rev-parse", "main"]),
+        main_on_server,
+        "{out}"
+    );
+    assert!(out.contains("Not pushing feat"), "{out}");
+
+    let (_, out) = run(&feat, &["--push-only"]);
+    assert_eq!(
+        git(&s.origin(), &["rev-parse", "main"]),
+        main_on_server,
+        "{out}"
+    );
+}
+
+#[test]
+fn branch_that_pushes_to_its_parents_remote_branch_is_not_pushed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    git(&s.repo, &["config", "push.default", "upstream"]);
+    // sub tracks, and so would push to, origin/pr: pr's PR branch.
+    let sub = s.root.join("wt-sub");
+    git(&s.repo, &["fetch", "-q", "origin"]);
+    git(
+        &s.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--track",
+            "-b",
+            "sub",
+            &sub.to_string_lossy(),
+            "origin/pr",
+        ],
+    );
+    commit_file(&sub, "sub.txt");
+    let pr_on_server = s.remote_pr();
+
+    let (_, out) = run(&sub, &["--push-only"]);
+    assert!(out.contains("Not pushing sub"), "{out}");
+    assert_eq!(s.remote_pr(), pr_on_server, "{out}");
+}
+
+#[test]
+fn held_branch_blocks_pushes_further_up_even_past_an_unchanged_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // main -> pr -> child -> leaf; child stays as on the server.
+    let leaf = add_branch(&s, "leaf", "child");
+    git(&leaf, &["push", "-q", "-u", "origin", "leaf"]);
+    commit_file(&leaf, "leaf2.txt");
+    let leaf_on_server = git(&s.origin(), &["rev-parse", "leaf"]);
+    s.maintainer_pushes();
+    git(&s.repo, &["fetch", "-q", "origin"]);
+
+    let out = wt_sync_fails(&s.pr, &["--push-only"]);
+    assert!(out.contains("Not pushing leaf"), "{out}");
+    assert_eq!(
+        git(&s.origin(), &["rev-parse", "leaf"]),
+        leaf_on_server,
+        "{out}"
+    );
+}
+
+#[test]
+fn branches_on_a_remote_that_failed_to_fetch_are_skipped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // The stack lives on a fork; main stays on origin.
+    git(&s.root, &["init", "-q", "--bare", "fork.git"]);
+    git(&s.repo, &["remote", "add", "fork", "../fork.git"]);
+    git(&s.pr, &["push", "-q", "-u", "fork", "pr"]);
+    git(
+        &s.root.join("wt-child"),
+        &["push", "-q", "-u", "fork", "child"],
+    );
+    s.main_moves();
+    std::fs::rename(s.root.join("fork.git"), s.root.join("fork-offline.git")).unwrap();
+    let pr_before = s.local("pr");
+
+    let out = wt_sync_fails(&s.pr, &["-u"]);
+    assert!(out.contains("Could not fetch fork"), "{out}");
+    assert!(out.contains("Skipping pr"), "{out}");
+    assert_eq!(s.local("pr"), pr_before, "{out}");
+}
+
+#[test]
+fn amend_after_the_reflog_expired_is_still_pushed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    git(&s.repo, &["reflog", "expire", "--expire=all", "--all"]);
+    // The amend's reflog entry records the published tip as its old value.
+    git(&s.pr, &["commit", "-q", "--amend", "-m", "pr, amended"]);
+    git(
+        &s.root.join("wt-child"),
+        &["rebase", "-q", "--onto", "pr", "pr@{1}"],
+    );
+
+    let out = wt_sync(&s.pr, &["--push-only"]);
+    assert!(out.contains("Pushed pr"), "{out}");
+    assert_eq!(s.remote_pr(), s.local("pr"));
+}
+
+#[test]
+fn remote_with_a_custom_fetch_mapping_is_not_pushed_to() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // origin/pr no longer necessarily means the server's pr.
+    git(
+        &s.repo,
+        &[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/heads/release:refs/remotes/origin/topic",
+        ],
+    );
+    commit_file(&s.pr, "pr2.txt");
+    let pr_on_server = s.remote_pr();
+
+    let (_, out) = run(&s.pr, &["--push-only"]);
+    assert!(out.contains("Not pushing pr"), "{out}");
+    assert_eq!(s.remote_pr(), pr_on_server, "{out}");
+}
+
+#[test]
+fn prune_rechecks_the_merge_after_the_parent_moves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // A first sync records pr as child's parent.
+    wt_sync(&s.pr, &[]);
+    // child is merged into pr and pushed; then pr is reset back, which the
+    // sync will push. After that push nothing on the server has child.
+    git(&s.pr, &["merge", "-q", "--ff-only", "child"]);
+    git(&s.pr, &["push", "-q", "origin", "pr"]);
+    git(&s.pr, &["reset", "-q", "--hard", "pr@{1}"]);
+
+    let (_, out) = run(&s.pr, &["-u", "-p", "-P"]);
+    assert!(s.root.join("wt-child").exists(), "child was pruned:\n{out}");
+    git(&s.repo, &["rev-parse", "--verify", "refs/heads/child"]);
+}
+
+#[test]
+fn rejected_push_blocks_pushes_further_up_even_past_an_unchanged_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // main -> pr -> child -> leaf. pr and leaf have new commits, child
+    // doesn't (nothing to push), and the server rejects pr.
+    let leaf = add_branch(&s, "leaf", "child");
+    git(&leaf, &["push", "-q", "-u", "origin", "leaf"]);
+    commit_file(&s.pr, "pr2.txt");
+    git(&s.root.join("wt-child"), &["rebase", "-q", "pr"]);
+    git(
+        &s.root.join("wt-child"),
+        &["push", "-q", "-f", "origin", "child"],
+    );
+    git(&leaf, &["rebase", "-q", "child"]);
+    let leaf_on_server = git(&s.origin(), &["rev-parse", "leaf"]);
+    let hook = s.origin().join("hooks/pre-receive");
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nwhile read old new ref; do [ \"$ref\" = refs/heads/pr ] && exit 1; done\nexit 0\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let out = wt_sync_fails(&s.pr, &["--push-only"]);
+    assert!(out.contains("Failed to push pr"), "{out}");
+    assert!(out.contains("Not pushing leaf"), "{out}");
+    assert_eq!(
+        git(&s.origin(), &["rev-parse", "leaf"]),
+        leaf_on_server,
+        "{out}"
+    );
 }
