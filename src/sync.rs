@@ -43,7 +43,7 @@ use worktrunk::styling::{
 
 use crate::gh_stack::{self, Catalog};
 use crate::remote_state::{
-    branch_remotes, commits, remote_state, BranchRemote, PushDest, Relation,
+    branch_remotes, commits, content_in, remote_state, BranchRemote, PushDest, Relation,
 };
 
 /// A branch whose work is already in its target (removed with `--prune`).
@@ -55,6 +55,8 @@ struct IntegratedBranch {
     /// branch deleted: a merge that exists only locally hasn't reached the
     /// remote yet, and deleting the branch there could close its open PR.
     merged_upstream: bool,
+    /// The target's upstream (`origin/main`), if any.
+    target_upstream: Option<String>,
 }
 
 /// A node in the dependency tree.
@@ -578,6 +580,29 @@ fn build_dependency_tree(
         }
     }
 
+    // A branch merged locally whose remote branch got commits that aren't
+    // merged (a maintainer's follow-up) isn't done. Keep it in the stack, so
+    // the remote check pulls or holds it, instead of pruning it and rebasing
+    // its children past those commits.
+    let remotes = branch_remotes(repo);
+    let root = root_tips(repo, &default_branch);
+    let root: Vec<&str> = root.iter().map(String::as_str).collect();
+    integrated.retain(|branch, (_, target)| {
+        let upstream = snapshot.upstream_of(target);
+        let Some(n) = unmerged_remote_commits(repo, &remotes, branch, target, upstream, &root)
+        else {
+            return true;
+        };
+        eprintln!(
+            "{}",
+            warning_message(cformat!(
+                "<bold>{branch}</> is merged into <bold>{target}</>, but its remote branch has {} not merged yet, pushed from somewhere else. Keeping it in the stack.",
+                commits(n)
+            ))
+        );
+        false
+    });
+
     // Determine parent for each branch. Branches listed in the stack file keep
     // their recorded parent; branches missing from it (no stack file yet, or
     // created after the last sync) get one inferred from the commit graph.
@@ -752,6 +777,7 @@ fn build_dependency_tree(
             branch,
             path,
             merged_upstream,
+            target_upstream: snapshot.upstream_of(&target).map(str::to_string),
         });
     }
 
@@ -960,8 +986,8 @@ struct StackRemote<'a> {
     branch: &'a str,
     dest: PushDest,
     worktree: PathBuf,
-    /// `Behind` or `Diverged`.
-    relation: Relation,
+    /// `Behind` or `Diverged`; `Err` when the comparison itself failed.
+    relation: Result<Relation, String>,
 }
 
 /// Stack branches someone else pushed to, typically a maintainer editing a
@@ -973,6 +999,8 @@ fn stack_remote_changes<'a>(
     branches: &[&'a str],
 ) -> Vec<StackRemote<'a>> {
     let remotes = branch_remotes(repo);
+    let root = root_tips(repo, &tree.root);
+    let root: Vec<&str> = root.iter().map(String::as_str).collect();
     let mut changes = Vec::new();
     for &branch in branches {
         let (Some(node), Some(dest)) = (
@@ -981,18 +1009,21 @@ fn stack_remote_changes<'a>(
         ) else {
             continue;
         };
-        // An error here is caught again, and reported, by the push check.
-        let Ok(Some(state)) = remote_state(repo, branch, &dest.tracking, &[]) else {
-            continue;
+        let relation = match remote_state(repo, branch, &dest.tracking, &root) {
+            Ok(None) => continue,
+            Ok(Some(state)) => match state.relation {
+                r @ (Relation::Behind(_) | Relation::Diverged(_)) => Ok(r),
+                _ => continue,
+            },
+            // Can't tell, so don't build on it.
+            Err(e) => Err(e.to_string()),
         };
-        if matches!(state.relation, Relation::Behind(_) | Relation::Diverged(_)) {
-            changes.push(StackRemote {
-                branch,
-                dest: dest.clone(),
-                worktree: node.path.clone(),
-                relation: state.relation,
-            });
-        }
+        changes.push(StackRemote {
+            branch,
+            dest: dest.clone(),
+            worktree: node.path.clone(),
+            relation,
+        });
     }
     changes
 }
@@ -1013,8 +1044,8 @@ struct StackPulls<'a, 'b> {
 /// So with `--pull` a branch that is only behind is fast-forwarded (returned
 /// here, applied by [`pull_stack_branches`]). Any other is held back: it and
 /// the branches on it are skipped, not rebased, not pushed.
-///
 fn plan_stack_pulls<'a, 'b>(
+    repo: &Repository,
     changes: &'b [StackRemote<'a>],
     opts: &SyncOptions,
 ) -> StackPulls<'a, 'b> {
@@ -1025,43 +1056,82 @@ fn plan_stack_pulls<'a, 'b>(
             branch, relation, ..
         } = change;
         let tracking = change.dest.short();
-        match relation {
-            Relation::Behind(n) if opts.pull => {
-                if opts.dry_run {
-                    eprintln!(
-                        "{}",
-                        progress_message(cformat!(
-                            "Would fast-forward <bold>{branch}</> to <bold>{tracking}</> ({})",
-                            commits(*n)
-                        ))
-                    );
+        let skip = match relation {
+            Err(e) => format!("couldn't compare it with <bold>{tracking}</>: {e}"),
+            Ok(Relation::Behind(n)) if opts.pull => {
+                if !opts.dry_run {
+                    to_pull.push(change);
+                    continue;
                 }
-                to_pull.push(change);
+                // The real run's merge would refuse these; say so now.
+                match fast_forward_blocker(repo, change) {
+                    Some(why) => {
+                        format!("couldn't fast-forward it to <bold>{tracking}</>: {why}")
+                    }
+                    None => {
+                        eprintln!(
+                            "{}",
+                            progress_message(cformat!(
+                                "Would fast-forward <bold>{branch}</> to <bold>{tracking}</> ({})",
+                                commits(*n)
+                            ))
+                        );
+                        to_pull.push(change);
+                        continue;
+                    }
+                }
             }
-            Relation::Behind(n) => {
-                held.insert(*branch);
-                eprintln!(
-                    "{}",
-                    warning_message(cformat!(
-                        "Skipping <bold>{branch}</>: <bold>{tracking}</> has {} it never had, pushed from somewhere else. Run with --pull to fast-forward it first.",
-                        commits(*n)
-                    ))
-                );
-            }
-            Relation::Diverged(n) => {
-                held.insert(*branch);
-                eprintln!(
-                    "{}",
-                    warning_message(cformat!(
-                        "Skipping <bold>{branch}</>: it has diverged from <bold>{tracking}</>, which has {} it never had (pushed from somewhere else, or your reflog no longer remembers them). Combine them with <bold>{branch}</> by hand, then run wt sync.",
-                        commits(*n)
-                    ))
-                );
-            }
-            _ => {}
-        }
+            Ok(Relation::Behind(n)) => format!(
+                "<bold>{tracking}</> has {} it never had, pushed from somewhere else. Run with --pull to fast-forward it first.",
+                commits(*n)
+            ),
+            Ok(Relation::Diverged(n)) => format!(
+                "it has diverged from <bold>{tracking}</>, which has {} it never had (pushed from somewhere else, or your reflog no longer remembers them). Combine them with <bold>{branch}</> by hand, then run wt sync.",
+                commits(*n)
+            ),
+            Ok(_) => continue,
+        };
+        held.insert(*branch);
+        eprintln!(
+            "{}",
+            warning_message(cformat!("Skipping <bold>{branch}</>: {skip}"))
+        );
     }
     StackPulls { to_pull, held }
+}
+
+/// Why `git merge --ff-only` would refuse to fast-forward this worktree, as
+/// far as can be told without trying: an operation in progress, uncommitted
+/// changes, or an untracked or ignored file where the remote adds one.
+fn fast_forward_blocker(repo: &Repository, change: &StackRemote) -> Option<String> {
+    let wt = repo.worktree_at(&change.worktree);
+    if let Ok(Some(op)) = wt.operation_in_progress() {
+        let op: &'static str = op.into();
+        return Some(format!("its worktree has a {op} in progress"));
+    }
+    let status = wt
+        .run_command(&["status", "--porcelain", "-uno"])
+        .unwrap_or_default();
+    if !status.trim().is_empty() {
+        return Some(format!(
+            "its worktree {} has uncommitted changes",
+            change.worktree.display()
+        ));
+    }
+    let added = repo
+        .run_command(&[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=A",
+            &format!("refs/heads/{}", change.branch),
+            &change.dest.tracking,
+        ])
+        .unwrap_or_default();
+    added
+        .lines()
+        .find(|path| change.worktree.join(path).exists())
+        .map(|path| format!("{path} exists in its worktree and the remote adds it"))
 }
 
 /// Fast-forward the stack branches [`plan_stack_pulls`] picked. One that
@@ -1077,7 +1147,7 @@ fn pull_stack_branches(repo: &Repository, stack: &mut StackPulls) {
         } = change;
         let tracking = dest.short();
         let n = match relation {
-            Relation::Behind(n) => *n,
+            Ok(Relation::Behind(n)) => *n,
             _ => 0,
         };
         match fast_forward_worktree(repo, &dest.tracking, worktree) {
@@ -1283,9 +1353,7 @@ pub fn handle_sync(opts: SyncOptions) -> anyhow::Result<()> {
     // Fetch from remote if requested (skip in dry-run)
     if opts.fetch && !opts.dry_run {
         eprintln!("{}", progress_message(cformat!("Fetching from remote...")));
-        let args = fetch_args(&repo);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        repo.run_command(&args).context("git fetch failed")?;
+        fetch(&repo, &default_branch)?;
         eprintln!("{}", success_message("Fetch complete"));
     }
 
@@ -1351,7 +1419,7 @@ pub fn handle_sync(opts: SyncOptions) -> anyhow::Result<()> {
     } else {
         stack_remote_changes(&repo, &tree, &branches_to_sync)
     };
-    let mut stack = plan_stack_pulls(&stack_changes, &opts);
+    let mut stack = plan_stack_pulls(&repo, &stack_changes, &opts);
 
     // Dry-run mode: show plan and exit
     if opts.dry_run {
@@ -1600,24 +1668,27 @@ pub fn handle_sync(opts: SyncOptions) -> anyhow::Result<()> {
     if opts.prune && !integrated.is_empty() {
         // Fresh snapshot: the rebase/push phases above may have moved refs.
         let snapshot = repo.capture_refs()?;
+        let remotes = branch_remotes(&repo);
+        let root = root_tips(&repo, &tree.root);
+        let root: Vec<&str> = root.iter().map(String::as_str).collect();
         eprintln!();
-        for IntegratedBranch {
-            branch,
-            path,
-            merged_upstream,
-        } in &integrated
-        {
-            eprintln!(
-                "{}",
-                progress_message(cformat!(
-                    "Removing integrated worktree <bold>{branch}</>..."
-                ))
-            );
+        for integrated_branch in &integrated {
+            let IntegratedBranch {
+                branch,
+                path,
+                merged_upstream,
+                ..
+            } = integrated_branch;
             let has_upstream = repo.branch(branch).upstream().ok().flatten().is_some();
+            let mut keep_note = None;
             let delete = if has_upstream && *merged_upstream {
-                match remote_delete(&repo, branch) {
-                    Ok(delete) => Some(delete),
-                    Err(why) => {
+                match remote_prune(&repo, &remotes, integrated_branch, &root) {
+                    RemotePrune::Delete(delete) => Some(delete),
+                    RemotePrune::Keep(note) => {
+                        keep_note = Some(note);
+                        None
+                    }
+                    RemotePrune::Skip(why) => {
                         eprintln!("{}", warning_message(why));
                         continue;
                     }
@@ -1625,6 +1696,12 @@ pub fn handle_sync(opts: SyncOptions) -> anyhow::Result<()> {
             } else {
                 None
             };
+            eprintln!(
+                "{}",
+                progress_message(cformat!(
+                    "Removing integrated worktree <bold>{branch}</>..."
+                ))
+            );
 
             let output = remove_worktree_with_cleanup(
                 &repo,
@@ -1686,6 +1763,8 @@ pub fn handle_sync(opts: SyncOptions) -> anyhow::Result<()> {
                         ))
                     );
                 }
+            } else if let Some(note) = keep_note {
+                eprintln!("{}", hint_message(note));
             } else if has_upstream {
                 eprintln!(
                     "{}",
@@ -1735,71 +1814,137 @@ struct RemoteDelete {
     remote: String,
     remote_branch: String,
     /// The remote tip that was checked; the delete fails if it moved since.
-    expected: Option<String>,
+    expected: String,
 }
 
 impl RemoteDelete {
     fn args(&self) -> Vec<String> {
-        let mut args = vec!["push".to_string()];
-        if let Some(expected) = &self.expected {
-            args.push(format!(
-                "--force-with-lease=refs/heads/{}:{expected}",
-                self.remote_branch
-            ));
-        }
-        args.extend([
+        // The lease and the deleted ref name the same full ref, so a tag of
+        // the same name is never what gets deleted.
+        vec![
+            "push".to_string(),
+            format!(
+                "--force-with-lease=refs/heads/{}:{}",
+                self.remote_branch, self.expected
+            ),
             self.remote.clone(),
-            "--delete".to_string(),
-            self.remote_branch.clone(),
-        ]);
-        args
+            format!(":refs/heads/{}", self.remote_branch),
+        ]
     }
 }
 
-/// How to delete an integrated branch's remote branch, or why not to prune
-/// the branch at all.
+/// What pruning does with an integrated branch's remote branch.
+enum RemotePrune {
+    Delete(RemoteDelete),
+    /// Remove the worktree and local branch, leave the remote branch.
+    Keep(String),
+    /// Don't prune the branch at all.
+    Skip(String),
+}
+
+/// How to delete an integrated branch's remote branch, if it is safe to.
+///
+/// Only the branch's own remote branch is deleted: its push destination,
+/// under the same name, tracked by no other local branch, and fetched, so
+/// its tip can be checked and pinned in the lease. Anything else (a branch
+/// pushed under another name could be pushing to `release`) is kept.
 ///
 /// The branch being merged says nothing about its remote branch: a
-/// maintainer may have pushed a follow-up commit to it after the merge.
-/// Deleting it would drop that commit, so such a branch is not pruned.
-fn remote_delete(repo: &Repository, branch: &str) -> Result<RemoteDelete, String> {
-    let dest = branch_remotes(repo).remove(branch).and_then(|r| r.push);
-    let Some(dest) = dest else {
-        // No single push destination: delete where git would push, as before.
-        let remote = repo
-            .branch(branch)
-            .push_remote()
-            .unwrap_or_else(|| "origin".to_string());
-        return Ok(RemoteDelete {
-            remote,
-            remote_branch: branch.to_string(),
-            expected: None,
-        });
+/// maintainer may have pushed a follow-up commit to it. Unless that commit
+/// is in the target's upstream too, the branch is not pruned.
+fn remote_prune(
+    repo: &Repository,
+    remotes: &HashMap<String, BranchRemote>,
+    integrated: &IntegratedBranch,
+    root: &[&str],
+) -> RemotePrune {
+    let branch = integrated.branch.as_str();
+    let Some(dest) = remotes.get(branch).and_then(|r| r.push.as_ref()) else {
+        return RemotePrune::Keep(format!(
+            "Keeping {branch}'s remote branch: git has no single place it pushes {branch}, so it can't be told apart from someone else's."
+        ));
     };
-    let expected = match remote_state(repo, branch, &dest.tracking, &[]) {
+    let short = dest.short();
+    if dest.remote_branch != branch {
+        return RemotePrune::Keep(format!(
+            "Keeping {short}: it isn't named {branch}, so it may not be {branch}'s own."
+        ));
+    }
+    let shared = remotes.iter().find(|(other, r)| {
+        other.as_str() != branch && r.push.as_ref().is_some_and(|p| p.tracking == dest.tracking)
+    });
+    if let Some((other, _)) = shared {
+        return RemotePrune::Keep(format!("Keeping {short}: {other} pushes there too."));
+    }
+    let state = match remote_state(repo, branch, &dest.tracking, root) {
         Err(e) => {
-            return Err(format!(
-                "Not removing {branch}: couldn't compare it with {}: {e}",
-                dest.short()
+            return RemotePrune::Keep(format!(
+                "Keeping {short}: couldn't compare it with {branch}: {e}"
             ))
         }
-        Ok(None) => None,
-        Ok(Some(state)) => match state.relation {
-            Relation::Behind(n) | Relation::Diverged(n) => {
-                return Err(format!(
-                    "Not removing {branch}: it is merged, but {} has {} it never had, pushed from somewhere else. Check them, then delete it by hand.",
-                    dest.short(),
-                    commits(n)
-                ))
-            }
-            _ => Some(state.remote_sha),
-        },
+        Ok(None) => {
+            return RemotePrune::Keep(format!(
+                "Keeping {short}: it isn't fetched, so it can't be checked."
+            ))
+        }
+        Ok(Some(state)) => state,
     };
-    Ok(RemoteDelete {
-        remote: dest.remote,
-        remote_branch: dest.remote_branch,
-        expected,
+    if let Relation::Behind(n) | Relation::Diverged(n) = state.relation {
+        let merged = integrated
+            .target_upstream
+            .as_deref()
+            .is_some_and(|upstream| content_in(repo, &state.remote_sha, upstream));
+        if !merged {
+            return RemotePrune::Skip(format!(
+                "Not removing {branch}: it is merged, but {short} has {} not merged yet, pushed from somewhere else. Check them, then delete it by hand.",
+                commits(n)
+            ));
+        }
+    }
+    RemotePrune::Delete(RemoteDelete {
+        remote: dest.remote.clone(),
+        remote_branch: dest.remote_branch.clone(),
+        expected: state.remote_sha,
     })
+}
+
+/// Commits on `branch`'s remote branch that are in neither `target` nor its
+/// upstream, if there are any.
+fn unmerged_remote_commits(
+    repo: &Repository,
+    remotes: &HashMap<String, BranchRemote>,
+    branch: &str,
+    target: &str,
+    target_upstream: Option<&str>,
+    root: &[&str],
+) -> Option<usize> {
+    let dest = remotes.get(branch)?.push.as_ref()?;
+    let state = remote_state(repo, branch, &dest.tracking, root).ok()??;
+    let (Relation::Behind(n) | Relation::Diverged(n)) = state.relation else {
+        return None;
+    };
+    let merged = content_in(repo, &state.remote_sha, target)
+        || target_upstream.is_some_and(|u| content_in(repo, &state.remote_sha, u));
+    (!merged).then_some(n)
+}
+
+/// The root branch's local and upstream tips. Commits there are nobody's
+/// lost work, so they don't count against a remote branch.
+fn root_tips(repo: &Repository, root: &str) -> Vec<String> {
+    [format!("refs/heads/{root}"), format!("{root}@{{upstream}}")]
+        .iter()
+        .filter_map(|rev| {
+            repo.run_command(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{rev}^{{commit}}"),
+            ])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        })
+        .collect()
 }
 
 /// Why the push step should fail the run, if it should.
@@ -1838,31 +1983,84 @@ fn branch_tips(repo: &Repository) -> HashMap<String, String> {
     .collect()
 }
 
-/// `git fetch` for every remote a local branch pulls from or pushes to.
+/// Remotes to fetch: the ones worktree branches pull from or push to, that
+/// are configured remotes (not `.` or a URL). `None` to fetch git's default.
 ///
 /// A bare `git fetch` only fetches the current branch's remote. In a fork
 /// that is often `upstream` (where `main` comes from), while the stack
 /// branches live on `origin`, so a maintainer's push there would go unseen.
-fn fetch_args(repo: &Repository) -> Vec<String> {
-    let output = repo
-        .run_command(&[
-            "for-each-ref",
-            "--format=%(upstream:remotename)%00%(push:remotename)",
-            "refs/heads",
-        ])
+fn fetch_remotes(repo: &Repository) -> Option<Vec<String>> {
+    let configured = repo.run_command(&["remote"]).unwrap_or_default();
+    let configured: HashSet<&str> = configured.lines().map(str::trim).collect();
+    let in_worktrees: Vec<String> = repo
+        .list_worktrees()
+        .map(|wts| wts.iter().filter_map(|wt| wt.branch.clone()).collect())
         .unwrap_or_default();
-    let remotes: std::collections::BTreeSet<&str> = output
-        .lines()
-        .flat_map(|line| line.split('\0'))
-        // `.` is the local repo; a URL is no remote name to fetch by.
-        .filter(|r| !r.is_empty() && *r != "." && !r.contains('/') && !r.contains(':'))
+    let remotes: std::collections::BTreeSet<String> = branch_remotes_named(repo)
+        .into_iter()
+        .filter(|(branch, _)| in_worktrees.contains(branch))
+        .flat_map(|(_, names)| names)
+        .filter(|r| configured.contains(r.as_str()))
         .collect();
-    let mut args = vec!["fetch".to_string()];
-    if remotes.len() > 1 {
-        args.push("--multiple".to_string());
+    (!remotes.is_empty()).then(|| remotes.into_iter().collect())
+}
+
+/// Each local branch's upstream and push remote names.
+fn branch_remotes_named(repo: &Repository) -> Vec<(String, Vec<String>)> {
+    repo.run_command(&[
+        "for-each-ref",
+        "--format=%(refname:strip=2)%00%(upstream:remotename)%00%(push:remotename)",
+        "refs/heads",
+    ])
+    .unwrap_or_default()
+    .lines()
+    .filter_map(|line| {
+        let mut fields = line.split('\0');
+        let branch = fields.next()?.to_string();
+        let names = fields
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Some((branch, names))
+    })
+    .collect()
+}
+
+/// The fetch commands `fetch` runs, for the dry run.
+fn fetch_commands(repo: &Repository) -> Vec<String> {
+    match fetch_remotes(repo) {
+        Some(remotes) => remotes.iter().map(|r| format!("git fetch {r}")).collect(),
+        None => vec!["git fetch".to_string()],
     }
-    args.extend(remotes.into_iter().map(str::to_owned));
-    args
+}
+
+/// Fetch every remote the worktree branches use, one at a time, so one
+/// unreachable remote (a colleague's fork that's offline) doesn't stop the
+/// rest. Only the root's remote is required: without it there's nothing
+/// to sync onto.
+fn fetch(repo: &Repository, root: &str) -> anyhow::Result<()> {
+    let Some(remotes) = fetch_remotes(repo) else {
+        repo.run_command(&["fetch"]).context("git fetch failed")?;
+        return Ok(());
+    };
+    let root_remote = branch_remotes_named(repo)
+        .into_iter()
+        .find(|(branch, _)| branch == root)
+        .and_then(|(_, names)| names.into_iter().next());
+    for remote in &remotes {
+        if let Err(e) = repo.run_command(&["fetch", remote]) {
+            if root_remote.as_deref() == Some(remote.as_str()) {
+                return Err(e.context(format!("git fetch {remote} failed")));
+            }
+            eprintln!(
+                "{}",
+                warning_message(cformat!(
+                    "Could not fetch <bold>{remote}</>: {e}. Branches there may be out of date."
+                ))
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Branches that have an upstream, paired with the remote to push them to.
@@ -2002,12 +2200,14 @@ enum PushMode {
 }
 
 impl PushTarget {
+    /// Fully qualified on both sides: a bare `pr` would let a configured
+    /// `remote.<name>.push` refspec pick the destination, and that one can
+    /// carry its own `+` that ignores the lease.
     fn refspec(&self) -> String {
-        if self.remote_branch == self.branch {
-            self.branch.clone()
-        } else {
-            format!("{}:{}", self.branch, self.remote_branch)
-        }
+        format!(
+            "refs/heads/{}:refs/heads/{}",
+            self.branch, self.remote_branch
+        )
     }
 
     fn args(&self) -> Vec<String> {
@@ -2079,12 +2279,25 @@ fn push_targets(
     // Every local branch, not only `branches`: a new branch's remote comes
     // from its parent, which may not be pushed in this run.
     let remotes = branch_remotes(repo);
+    let root = root_tips(repo, &tree.root);
     let mut plan = PushPlan::default();
     let mut unpublished = Vec::new();
+    // Held back here, so the branches on them are too: pushing a child built
+    // on a parent the remote doesn't have would publish a stale stack.
+    let mut held: HashSet<&str> = HashSet::new();
     for &branch in branches {
         let Some(info) = remotes.get(branch) else {
             continue;
         };
+        let parent = tree.nodes.get(branch).and_then(|n| n.parent.as_deref());
+        if let Some(parent) = parent.filter(|p| held.contains(p)) {
+            held.insert(branch);
+            plan.held += 1;
+            plan.notes.push(format!(
+                "Not pushing {branch}: its parent {parent} isn't pushed."
+            ));
+            continue;
+        }
         if info.upstream.is_empty() {
             if !publish {
                 unpublished.push(branch);
@@ -2115,9 +2328,11 @@ fn push_targets(
             .get(branch)
             .map(String::as_str)
             .into_iter()
+            .chain(root.iter().map(String::as_str))
             .collect();
         let mode = match remote_state(repo, branch, &dest.tracking, &tips) {
             Err(e) => {
+                held.insert(branch);
                 plan.held += 1;
                 plan.notes.push(format!(
                     "Not pushing {branch}: couldn't compare it with {}: {e}",
@@ -2140,6 +2355,7 @@ fn push_targets(
                         expected: state.remote_sha,
                     },
                     Relation::Behind(n) | Relation::Diverged(n) => {
+                        held.insert(branch);
                         plan.held += 1;
                         plan.notes
                             .push(behind_note(branch, &dest.short(), &relation, n));
@@ -2241,8 +2457,22 @@ fn push_branches(
     for why in &plan.notes {
         eprintln!("{}", warning_message(why));
     }
+    let mut held = plan.held;
+    let mut not_pushed: HashSet<&str> = HashSet::new();
     for target in &plan.targets {
         let PushTarget { branch, remote, .. } = target;
+        let parent = tree.nodes.get(branch).and_then(|n| n.parent.as_deref());
+        if let Some(parent) = parent.filter(|p| not_pushed.contains(p)) {
+            not_pushed.insert(branch);
+            held += 1;
+            eprintln!(
+                "{}",
+                warning_message(cformat!(
+                    "Not pushing <bold>{branch}</>: its parent <bold>{parent}</> failed to push"
+                ))
+            );
+            continue;
+        }
         let publishing = matches!(target.mode, PushMode::Publish);
         let verb = if publishing { "Publishing" } else { "Pushing" };
         eprintln!(
@@ -2258,6 +2488,7 @@ fn push_branches(
             }
             Err(e) => {
                 failed += 1;
+                not_pushed.insert(branch);
                 eprintln!(
                     "{}",
                     error_message(cformat!("Failed to push <bold>{branch}</>: {e}"))
@@ -2268,7 +2499,7 @@ fn push_branches(
     PushOutcome {
         attempted: plan.targets.len(),
         failed,
-        held: plan.held,
+        held,
     }
 }
 
@@ -2286,7 +2517,9 @@ fn print_sync_plan(
     if opts.verbose && (opts.fetch || !to_pull.is_empty()) {
         eprintln!("Fetch:");
         if opts.fetch {
-            eprintln!("    $ git {}", fetch_args(repo).join(" "));
+            for command in fetch_commands(repo) {
+                eprintln!("    $ {command}");
+            }
         }
         if let Some(PendingFastForward { upstream, worktree }) = pending_ff {
             eprintln!(
@@ -2454,17 +2687,26 @@ fn print_sync_plan(
     if opts.prune && !integrated.is_empty() {
         eprintln!();
         eprintln!("Prune (integrated branches):");
-        for IntegratedBranch {
-            branch,
-            path,
-            merged_upstream,
-        } in integrated
-        {
+        let remotes = branch_remotes(repo);
+        let root = root_tips(repo, &tree.root);
+        let root: Vec<&str> = root.iter().map(String::as_str).collect();
+        for integrated_branch in integrated {
+            let IntegratedBranch {
+                branch,
+                path,
+                merged_upstream,
+                ..
+            } = integrated_branch;
             let has_upstream = repo.branch(branch).upstream().ok().flatten().is_some();
+            let mut keep_note = None;
             let delete = if has_upstream && *merged_upstream {
-                match remote_delete(repo, branch) {
-                    Ok(delete) => Some(delete),
-                    Err(why) => {
+                match remote_prune(repo, &remotes, integrated_branch, &root) {
+                    RemotePrune::Delete(delete) => Some(delete),
+                    RemotePrune::Keep(note) => {
+                        keep_note = Some(note);
+                        None
+                    }
+                    RemotePrune::Skip(why) => {
                         eprintln!("  {why}");
                         continue;
                     }
@@ -2493,9 +2735,12 @@ fn print_sync_plan(
                 eprintln!("    $ git branch -D {branch}");
                 if let Some(delete) = &delete {
                     eprintln!("    $ git {}", delete.args().join(" "));
-                } else if has_upstream {
+                } else if has_upstream && keep_note.is_none() {
                     eprintln!("    # keep {prune_remote}/{branch}: merge not on the remote yet");
                 }
+            }
+            if let Some(note) = keep_note {
+                eprintln!("    {note}");
             }
         }
     }

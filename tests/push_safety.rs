@@ -433,17 +433,20 @@ fn prune_keeps_a_merged_branch_whose_remote_got_another_commit() {
 
     // A dry run doesn't fetch, so fetch first, as the real run will.
     git(&s.repo, &["fetch", "-q", "origin"]);
+    // pr isn't done: it stays in the stack, and --pull brings the commit in.
     let plan = wt_sync(&s.repo, &["--all", "-u", "-P", "-n"]);
-    assert!(plan.contains("Not removing pr"), "{plan}");
+    assert!(plan.contains("Keeping it in the stack"), "{plan}");
+    assert!(!plan.contains("remove pr"), "{plan}");
 
     let out = wt_sync(&s.repo, &["--all", "-u", "-P"]);
-    assert!(out.contains("Not removing pr"), "{out}");
+    assert!(out.contains("Keeping it in the stack"), "{out}");
     assert_eq!(
         s.remote_pr(),
         theirs,
         "maintainer's commit was deleted:\n{out}"
     );
     assert!(s.pr.exists(), "{out}");
+    assert_eq!(s.local("pr"), theirs, "{out}");
 }
 
 #[test]
@@ -491,4 +494,166 @@ fn fork_fetch_sees_a_push_to_the_stack_remote() {
     let out = wt_sync(&s.repo, &["--all", "-u"]);
     assert!(out.contains("Fast-forwarded pr"), "{out}");
     assert_eq!(s.local("pr"), theirs, "{out}");
+}
+
+#[test]
+fn prune_deletes_a_remote_branch_whose_extra_commit_was_merged_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // GitHub's "Update branch": main moves, the maintainer merges it into
+    // origin/pr, then squash-merges the PR. Nothing on origin/pr is lost.
+    s.main_moves();
+    git(&s.maintainer, &["fetch", "-q", "origin"]);
+    git(&s.maintainer, &["checkout", "-q", "-B", "pr", "origin/pr"]);
+    git(&s.maintainer, &["merge", "-q", "--no-edit", "origin/main"]);
+    git(&s.maintainer, &["push", "-q", "origin", "pr"]);
+    git(
+        &s.maintainer,
+        &["checkout", "-q", "-B", "main", "origin/main"],
+    );
+    git(&s.maintainer, &["merge", "-q", "--squash", "pr"]);
+    git(&s.maintainer, &["commit", "-q", "-m", "pr (squashed)"]);
+    git(&s.maintainer, &["push", "-q", "origin", "main"]);
+
+    let out = wt_sync(&s.repo, &["--all", "-u", "-P"]);
+    assert!(out.contains("Removed integrated worktree pr"), "{out}");
+    let heads = git(
+        &s.origin(),
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    );
+    assert!(
+        !heads.lines().any(|h| h == "pr"),
+        "origin/pr not deleted:\n{out}"
+    );
+}
+
+#[test]
+fn prune_keeps_a_remote_branch_with_another_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // push.default=upstream: topic tracks, and so pushes to, origin/release.
+    git(&s.repo, &["config", "push.default", "upstream"]);
+    let topic = s.root.join("wt-topic");
+    git(
+        &s.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "topic",
+            &topic.to_string_lossy(),
+            "main",
+        ],
+    );
+    commit_file(&topic, "topic.txt");
+    git(&topic, &["push", "-q", "origin", "topic:release"]);
+    git(&topic, &["branch", "-q", "-u", "origin/release"]);
+    git(&s.repo, &["merge", "-q", "--ff-only", "topic"]);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+
+    let out = wt_sync(&s.repo, &["--all", "-P"]);
+    assert!(out.contains("Removed integrated worktree topic"), "{out}");
+    assert!(out.contains("Keeping origin/release"), "{out}");
+    git(
+        &s.origin(),
+        &["rev-parse", "--verify", "refs/heads/release"],
+    );
+}
+
+#[test]
+fn prune_keeps_the_remote_branch_when_git_has_no_push_destination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    git(&s.repo, &["config", "push.default", "nothing"]);
+    git(&s.repo, &["merge", "-q", "--ff-only", "pr"]);
+    git(&s.repo, &["push", "-q", "origin", "main"]);
+
+    let out = wt_sync(&s.repo, &["--all", "-P"]);
+    assert!(out.contains("Removed integrated worktree pr"), "{out}");
+    assert!(out.contains("Keeping pr's remote branch"), "{out}");
+    git(&s.origin(), &["rev-parse", "--verify", "refs/heads/pr"]);
+}
+
+#[test]
+fn push_only_does_not_push_a_child_of_a_held_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    s.maintainer_pushes();
+    git(&s.repo, &["fetch", "-q", "origin"]);
+    commit_file(&s.root.join("wt-child"), "child2.txt");
+    let child_before = s.remote_child();
+
+    let out = wt_sync_fails(&s.pr, &["--push-only"]);
+    assert!(
+        out.contains("Not pushing child: its parent pr isn't pushed"),
+        "{out}"
+    );
+    assert_eq!(s.remote_child(), child_before, "{out}");
+}
+
+#[test]
+fn unreachable_remote_of_another_branch_does_not_stop_the_fetch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // An old branch, in a worktree, that pushes to a fork that's gone.
+    git(&s.repo, &["remote", "add", "gone", "../no-such-remote.git"]);
+    let old = s.root.join("wt-old");
+    git(
+        &s.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "old",
+            &old.to_string_lossy(),
+            "main",
+        ],
+    );
+    git(&s.repo, &["config", "branch.old.pushRemote", "gone"]);
+    let theirs = s.maintainer_pushes();
+
+    let out = wt_sync(&s.pr, &["-u"]);
+    assert!(out.contains("Could not fetch gone"), "{out}");
+    assert_eq!(s.local("pr"), theirs, "{out}");
+}
+
+#[test]
+fn dry_run_says_when_a_fast_forward_would_fail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    std::fs::write(s.repo.join(".git/info/exclude"), "local.conf\n").unwrap();
+    std::fs::write(s.pr.join("local.conf"), "mine").unwrap();
+    s.maintainer_pushes_file("local.conf");
+    git(&s.repo, &["fetch", "-q", "origin"]);
+
+    let plan = wt_sync(&s.pr, &["-u", "-p", "-n"]);
+    assert!(
+        plan.contains("Skipping pr: couldn't fast-forward"),
+        "{plan}"
+    );
+    assert!(!plan.contains("Would fast-forward pr"), "{plan}");
+    assert!(!plan.contains("push child"), "{plan}");
+}
+
+#[test]
+fn pushes_name_both_refs_in_full() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // A configured push refspec must not pick the destination (or force).
+    git(
+        &s.repo,
+        &["config", "remote.origin.push", "+refs/heads/*:refs/heads/*"],
+    );
+    s.main_moves();
+
+    let plan = wt_sync(&s.pr, &["-p", "-n", "-v"]);
+    assert!(
+        plan.contains("origin refs/heads/pr:refs/heads/pr"),
+        "{plan}"
+    );
+    let out = wt_sync(&s.pr, &["-p"]);
+    assert!(out.contains("Pushed pr"), "{out}");
+    assert_eq!(s.remote_pr(), s.local("pr"));
 }

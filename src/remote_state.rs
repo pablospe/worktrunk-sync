@@ -102,8 +102,10 @@ pub struct RemoteState {
 /// Compare `branch` with the remote-tracking ref `tracking` (a full ref).
 /// `Ok(None)` when the remote-tracking ref doesn't exist.
 ///
-/// "Never had" is judged against the branch's reflog, plus `known_tips`
-/// (tips this run saw, so a rebase it just did counts even with reflogs off).
+/// "Never had" is judged against the branch's reflog, plus `known_tips`:
+/// tips this run saw (so a rebase it just did counts even with reflogs off),
+/// and the root branch's local and upstream tips (commits already on `main`,
+/// as a GitHub "Update branch" merge brings in, are nobody's lost work).
 pub fn remote_state(
     repo: &Repository,
     branch: &str,
@@ -148,11 +150,14 @@ fn resolve(repo: &Repository, rev: &str) -> Option<String> {
 }
 
 /// Every commit `branch` has pointed at, newest first.
+///
+/// `rev-list --walk-reflogs` is plumbing: unlike `reflog show`, it prints
+/// bare SHAs whatever the user's log config (`log.showSignature` would add
+/// verification lines).
 fn reflog(repo: &Repository, branch: &str) -> Vec<String> {
     repo.run_command(&[
-        "reflog",
-        "show",
-        "--format=%H",
+        "rev-list",
+        "--walk-reflogs",
         &format!("refs/heads/{branch}"),
     ])
     .unwrap_or_default()
@@ -182,11 +187,13 @@ fn count_unreachable(repo: &Repository, tip: &str, from: &[String]) -> anyhow::R
         input.push_str(sha);
         input.push('\n');
     }
-    child
+    // If git dies early (a bad line), the write fails with a broken pipe;
+    // its stderr below says why, so report that instead.
+    let written = child
         .stdin
         .take()
         .expect("stdin is piped")
-        .write_all(input.as_bytes())?;
+        .write_all(input.as_bytes());
     let output = child.wait_with_output()?;
     if !output.status.success() {
         bail!(
@@ -194,10 +201,39 @@ fn count_unreachable(repo: &Repository, tip: &str, from: &[String]) -> anyhow::R
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
+    written.context("failed to write to git rev-list")?;
     String::from_utf8_lossy(&output.stdout)
         .trim()
         .parse()
         .context("unexpected git rev-list output")
+}
+
+/// Whether merging `tip` into `target` would change nothing: everything on
+/// `tip` is already in `target`, even under other SHAs (a squash merge, or
+/// a "merge main into the PR" commit that was itself merged).
+pub fn content_in(repo: &Repository, tip: &str, target: &str) -> bool {
+    let Ok(path) = repo.repo_path() else {
+        return false;
+    };
+    let Ok(output) = Command::new("git")
+        .args(["merge-tree", "--write-tree", "--no-messages", target, tip])
+        .current_dir(path)
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false; // conflicts, or an error: not provably in
+    }
+    let merged = String::from_utf8_lossy(&output.stdout);
+    let merged = merged.lines().next().unwrap_or_default().trim();
+    repo.run_command(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{target}^{{tree}}"),
+    ])
+    .is_ok_and(|tree| tree.trim() == merged)
 }
 
 /// "1 commit", "3 commits".

@@ -212,7 +212,10 @@ fn publish_pushes_new_branches_to_the_stack_remote_not_the_forks_upstream() {
 
     let plan = wt_sync(&repo, &["--all", "--publish", "-n", "-v"]);
     assert!(plan.contains("publish b to origin"), "{plan}");
-    assert!(plan.contains("$ git push -u origin b"), "{plan}");
+    assert!(
+        plan.contains("$ git push -u origin refs/heads/b:refs/heads/b"),
+        "{plan}"
+    );
     assert!(plan.contains("publish c to origin"), "{plan}");
 
     let out = wt_sync(&repo, &["--all", "--publish"]);
