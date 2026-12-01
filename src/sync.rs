@@ -2028,6 +2028,45 @@ fn remote_prune(
             "Not removing {branch}: it is merged, but {short} has commits that aren't, pushed from somewhere else. Check them, then delete it by hand."
         ));
     }
+    // The merge was judged against the target's remote-tracking ref, which
+    // can be stale (the server deleted or reset it, and the fetch didn't
+    // prune). Before deleting the branch's only server copy, confirm the
+    // server still has the target where we think it is.
+    if !integrated.target_upstream.is_empty() {
+        let target_remote = remotes
+            .get(&integrated.target)
+            .map(|r| r.upstream_remote.as_str())
+            .unwrap_or_default();
+        let confirmed = integrated
+            .target_upstream
+            .strip_prefix(&format!("refs/remotes/{target_remote}/"))
+            .is_some_and(|name| {
+                let local = repo
+                    .run_command(&[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &integrated.target_upstream,
+                    ])
+                    .unwrap_or_default();
+                let server = repo
+                    .run_command(&[
+                        "ls-remote",
+                        "--heads",
+                        target_remote,
+                        &format!("refs/heads/{name}"),
+                    ])
+                    .unwrap_or_default();
+                let server = server.split_whitespace().next().unwrap_or_default();
+                !server.is_empty() && server == local.trim()
+            });
+        if !confirmed {
+            return RemotePrune::Keep(format!(
+                "Keeping {short}: the server's copy of {}'s upstream isn't where the last fetch left it, so the merge can't be confirmed there.",
+                integrated.target
+            ));
+        }
+    }
     RemotePrune::Delete(RemoteDelete {
         remote: dest.remote.clone(),
         remote_branch: dest.remote_branch.clone(),
@@ -2422,9 +2461,10 @@ struct PushTarget {
 }
 
 enum PushMode {
-    /// No upstream yet (`--publish`): `git push -u`, which fails rather than
-    /// overwrite a remote branch of the same name.
-    Publish,
+    /// No upstream yet (`--publish`): `git push -u`, leased on the remote
+    /// branch being absent, or (pushed before without `-u`) on the tip it
+    /// was checked at.
+    Publish { expected: Option<String> },
     /// The remote tip is an ancestor: a plain push, which git refuses if the
     /// remote moved meanwhile.
     FastForward,
@@ -2458,8 +2498,19 @@ impl PushTarget {
         match &self.mode {
             // `-u` alone would fast-forward a remote branch that already
             // exists under that name; the lease insists it doesn't.
-            PushMode::Publish => {
+            // Checked to be ours: push and set upstream in one go.
+            PushMode::Publish {
+                expected: Some(expected),
+            } => {
                 args.push("-u".to_string());
+                args.push(lease(expected));
+            }
+            // Not fetched: the lease insists it's absent, but a branch
+            // already at this very commit counts as "up to date" and `-u`
+            // would adopt it. So no `-u`; the upstream is set only when the
+            // porcelain output says the branch was created.
+            PushMode::Publish { expected: None } => {
+                args.push("--porcelain".to_string());
                 args.push(lease(""));
             }
             PushMode::FastForward => {}
@@ -2568,20 +2619,77 @@ fn push_targets(
                                 .as_ref()
                                 .is_some_and(|d| d.remote == remote && d.remote_branch == branch)
                         });
-                    if taken {
-                        held.insert(branch);
-                        plan.held += 1;
-                        plan.notes.push(format!(
-                            "Not publishing {branch}: {remote}/{branch} is already another branch's. Publish it under another name with `git push -u {remote} {branch}:<name>`."
-                        ));
+                    // Pushed before without `-u`, the remote branch exists:
+                    // check it like any other push before setting upstream.
+                    let tracking = format!("refs/remotes/{remote}/{branch}");
+                    let state = if taken {
+                        None
                     } else {
-                        plan.targets.push(PushTarget {
-                            branch: branch.to_string(),
-                            remote,
-                            remote_branch: branch.to_string(),
-                            mode: PushMode::Publish,
-                        });
-                    }
+                        Some(remote_state(repo, branch, &tracking, &[], &[]))
+                    };
+                    let expected = match state {
+                        None => {
+                            held.insert(branch);
+                            plan.held += 1;
+                            plan.notes.push(format!(
+                                "Not publishing {branch}: {remote}/{branch} is already another branch's. Publish it under another name with `git push -u {remote} {branch}:<name>`."
+                            ));
+                            continue;
+                        }
+                        Some(Err(e)) => {
+                            held.insert(branch);
+                            plan.held += 1;
+                            plan.notes.push(format!(
+                                "Not publishing {branch}: couldn't compare it with {remote}/{branch}: {e}"
+                            ));
+                            continue;
+                        }
+                        Some(Ok(None)) => None,
+                        Some(Ok(Some(state))) => match state.relation {
+                            Relation::Behind(n) | Relation::Diverged(n) => {
+                                held.insert(branch);
+                                plan.held += 1;
+                                plan.notes.push(behind_note(
+                                    branch,
+                                    &format!("{remote}/{branch}"),
+                                    &state.relation,
+                                    n,
+                                ));
+                                continue;
+                            }
+                            // Only proof the remote branch is this one's: it
+                            // holds an older commit of the branch's own. One at
+                            // the very same commit, or sitting on `main`'s
+                            // commits, could be anyone's.
+                            Relation::Same => {
+                                held.insert(branch);
+                                plan.held += 1;
+                                plan.notes.push(format!(
+                                    "Not publishing {branch}: {remote}/{branch} already exists at the same commit, so it may be someone else's. If it's yours, run `git branch -u {remote}/{branch} {branch}`."
+                                ));
+                                continue;
+                            }
+                            _ if root.iter().any(|tip| {
+                                repo.is_ancestor_by_sha(&state.remote_sha, tip)
+                                    .unwrap_or(true)
+                            }) =>
+                            {
+                                held.insert(branch);
+                                plan.held += 1;
+                                plan.notes.push(format!(
+                                    "Not publishing {branch}: {remote}/{branch} already exists with none of {branch}'s commits, so it may be someone else's. Publish under another name with `git push -u {remote} {branch}:<name>`."
+                                ));
+                                continue;
+                            }
+                            _ => Some(state.remote_sha),
+                        },
+                    };
+                    plan.targets.push(PushTarget {
+                        branch: branch.to_string(),
+                        remote,
+                        remote_branch: branch.to_string(),
+                        mode: PushMode::Publish { expected },
+                    });
                 }
                 None => plan.notes.push(format!(
                     "Not publishing {branch}: no remote to publish it to. Add one with `git remote add origin <url>`."
@@ -2706,8 +2814,9 @@ fn publish_remote(
         // A parent git pushes to a real remote. One with no push
         // destination at all (tracking `upstream/main` under `simple`) says
         // nothing about where its children go.
+        // An explicit pushRemote (differing from where it pulls) counts too.
         if let Some(r) = remotes.get(p).filter(|r| {
-            (r.push.is_some() || r.push_problem.is_some())
+            (r.push.is_some() || r.push_problem.is_some() || r.push_remote != r.upstream_remote)
                 && !r.push_remote.is_empty()
                 && r.push_remote != "."
         }) {
@@ -2759,6 +2868,7 @@ fn push_branches(
     }
     let mut attempted = 0;
     let mut blocked = 0;
+    let mut held = plan.held;
     let mut not_pushed: HashSet<&str> = HashSet::new();
     for target in &plan.targets {
         let PushTarget { branch, remote, .. } = target;
@@ -2774,7 +2884,7 @@ fn push_branches(
             continue;
         }
         attempted += 1;
-        let publishing = matches!(target.mode, PushMode::Publish);
+        let publishing = matches!(target.mode, PushMode::Publish { .. });
         let verb = if publishing { "Publishing" } else { "Pushing" };
         eprintln!(
             "{}",
@@ -2783,7 +2893,22 @@ fn push_branches(
         let args = target.args();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         match repo.run_command(&args) {
-            Ok(_) => {
+            Ok(out) => {
+                if let PushMode::Publish { expected: None } = target.mode {
+                    let created = out.lines().any(|line| line.starts_with('*'));
+                    if !created {
+                        held += 1;
+                        eprintln!(
+                            "{}",
+                            warning_message(cformat!(
+                                "Not publishing <bold>{branch}</>: {remote}/{branch} already exists at the same commit, so it may be someone else's. If it's yours, run `git branch -u {remote}/{branch} {branch}`."
+                            ))
+                        );
+                        continue;
+                    }
+                    let upstream = format!("{remote}/{}", target.remote_branch);
+                    let _ = repo.run_command(&["branch", "--set-upstream-to", &upstream, branch]);
+                }
                 let done = if publishing { "Published" } else { "Pushed" };
                 eprintln!("{}", success_message(cformat!("{done} <bold>{branch}</>")));
             }
@@ -2800,7 +2925,7 @@ fn push_branches(
     PushOutcome {
         attempted,
         failed,
-        held: plan.held,
+        held,
         blocked,
     }
 }
@@ -3064,7 +3189,7 @@ fn print_sync_plan(
 
 fn print_push_plan(plan: &PushPlan, verbose: bool) {
     for target in &plan.targets {
-        let verb = if matches!(target.mode, PushMode::Publish) {
+        let verb = if matches!(target.mode, PushMode::Publish { .. }) {
             "publish"
         } else {
             "push"

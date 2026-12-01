@@ -1108,3 +1108,128 @@ fn publish_wont_fast_forward_an_existing_remote_branch() {
         "{out}"
     );
 }
+
+#[test]
+fn publish_sets_upstream_on_a_branch_pushed_before_without_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    let feat = add_branch(&s, "feat", "main");
+    git(&feat, &["push", "-q", "origin", "feat"]);
+    commit_file(&feat, "feat2.txt");
+
+    let plan = wt_sync(&feat, &["--publish", "-n"]);
+    assert!(plan.contains("publish feat to origin"), "{plan}");
+    let out = wt_sync(&feat, &["--publish"]);
+    assert!(out.contains("Published feat"), "{out}");
+    assert_eq!(git(&s.origin(), &["rev-parse", "feat"]), s.local("feat"));
+    assert_eq!(
+        git(&s.repo, &["rev-parse", "--abbrev-ref", "feat@{upstream}"]),
+        "origin/feat"
+    );
+}
+
+#[test]
+fn publish_holds_a_branch_whose_remote_got_someone_elses_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    let feat = add_branch(&s, "feat", "main");
+    git(&feat, &["push", "-q", "origin", "feat"]);
+    git(&s.maintainer, &["fetch", "-q", "origin"]);
+    git(
+        &s.maintainer,
+        &["checkout", "-q", "-B", "feat", "origin/feat"],
+    );
+    commit_file(&s.maintainer, "theirs.txt");
+    git(&s.maintainer, &["push", "-q", "origin", "feat"]);
+    git(&s.repo, &["fetch", "-q", "origin"]);
+    commit_file(&feat, "feat2.txt");
+    let theirs = git(&s.origin(), &["rev-parse", "feat"]);
+
+    let out = wt_sync_fails(&feat, &["--publish", "--push-only"]);
+    assert!(out.contains("Not pushing feat"), "{out}");
+    assert_eq!(git(&s.origin(), &["rev-parse", "feat"]), theirs, "{out}");
+}
+
+#[test]
+fn publish_wont_adopt_an_unfetched_branch_at_the_same_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // Someone created origin/rc at a commit; we never fetched it, and our
+    // new local rc sits at that same commit.
+    let rc = add_branch(&s, "rc", "main");
+    git(&rc, &["push", "-q", "origin", "rc"]);
+    git(&s.repo, &["update-ref", "-d", "refs/remotes/origin/rc"]);
+
+    let (_, out) = run(&rc, &["--push-only", "--publish"]);
+    assert!(out.contains("Not publishing rc"), "{out}");
+    let upstream = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "rc@{upstream}"])
+        .current_dir(&s.repo)
+        .output()
+        .unwrap();
+    assert!(!upstream.status.success(), "rc adopted origin/rc:\n{out}");
+}
+
+#[test]
+fn publish_follows_a_parents_explicit_push_remote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    // Fork flow under push.default=simple: parent tracks origin/main and
+    // pushes to fork via pushRemote.
+    git(&s.root, &["init", "-q", "--bare", "fork.git"]);
+    git(&s.repo, &["remote", "add", "fork", "../fork.git"]);
+    git(&s.repo, &["fetch", "-q", "origin"]);
+    let parent = s.root.join("wt-parent");
+    git(
+        &s.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--track",
+            "-b",
+            "parent",
+            &parent.to_string_lossy(),
+            "origin/main",
+        ],
+    );
+    commit_file(&parent, "parent.txt");
+    git(&s.repo, &["config", "branch.parent.pushRemote", "fork"]);
+    git(&parent, &["push", "-q", "fork", "parent"]);
+    add_branch(&s, "kid", "parent");
+
+    let (_, out) = run(&parent, &["--push-only", "--publish"]);
+    assert!(out.contains("Published kid"), "{out}");
+    git(
+        &s.root.join("fork.git"),
+        &["rev-parse", "--verify", "refs/heads/kid"],
+    );
+    let on_origin = Command::new("git")
+        .args(["rev-parse", "--verify", "refs/heads/kid"])
+        .current_dir(s.origin())
+        .output()
+        .unwrap();
+    assert!(!on_origin.status.success(), "kid went to origin:\n{out}");
+}
+
+#[test]
+fn prune_keeps_the_remote_branch_when_the_targets_server_branch_is_gone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = setup(tmp.path());
+    wt_sync(&s.pr, &[]); // record pr as child's parent
+                         // child merged into pr on the server; then the server deletes pr, and
+                         // our fetch keeps the stale origin/pr that still shows the merge.
+    git(&s.pr, &["merge", "-q", "--ff-only", "child"]);
+    git(&s.pr, &["push", "-q", "origin", "pr"]);
+    git(&s.pr, &["reset", "-q", "--hard", "pr@{1}"]);
+    commit_file(&s.pr, "pr-local.txt");
+    git(&s.maintainer, &["push", "-q", "origin", "--delete", "pr"]);
+    let child_on_server = s.remote_child();
+
+    let (_, out) = run(&s.repo, &["--all", "-u", "-P"]);
+    assert_eq!(
+        s.remote_child(),
+        child_on_server,
+        "origin/child deleted:\n{out}"
+    );
+}
